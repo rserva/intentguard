@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -37,7 +38,7 @@ var skipDirs = map[string]bool{
 
 // RunProbes executes each configured probe command inside the repository.
 // On Unix the command is run via "sh -c"; on Windows via "cmd /c".
-// If a probe specifies OutputPath, the combined output is written there.
+// If a probe specifies OutputPath, the standard output is written there.
 func RunProbes(ctx context.Context, repoRoot string, probes []config.ProbeConfig) error {
 	for _, probe := range probes {
 		if err := runProbe(ctx, repoRoot, probe); err != nil {
@@ -50,7 +51,20 @@ func RunProbes(ctx context.Context, repoRoot string, probes []config.ProbeConfig
 func runProbe(ctx context.Context, repoRoot string, probe config.ProbeConfig) error {
 	dir := repoRoot
 	if probe.Dir != "" {
-		dir = filepath.Join(repoRoot, probe.Dir)
+		relDir, ok := config.NormalizeRelPath(repoRoot, probe.Dir)
+		if !ok {
+			return fmt.Errorf("probe dir %q escapes repository", probe.Dir)
+		}
+		dir = filepath.Join(repoRoot, filepath.FromSlash(relDir))
+	}
+
+	var outPath string
+	if probe.OutputPath != "" {
+		relOut, ok := config.NormalizeRelPath(repoRoot, probe.OutputPath)
+		if !ok || relOut == "" || relOut == "." {
+			return fmt.Errorf("probe output_path %q escapes repository", probe.OutputPath)
+		}
+		outPath = filepath.Join(repoRoot, filepath.FromSlash(relOut))
 	}
 
 	var cmd *exec.Cmd
@@ -75,18 +89,17 @@ func runProbe(ctx context.Context, repoRoot string, probe config.ProbeConfig) er
 		output += stderr.String()
 	}
 
-	if probe.OutputPath != "" {
-		outPath := filepath.Join(repoRoot, probe.OutputPath)
+	if err != nil {
+		return fmt.Errorf("command failed: %w (output: %s)", err, output)
+	}
+
+	if outPath != "" {
 		if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o755); mkErr != nil {
 			return fmt.Errorf("creating output directory: %w", mkErr)
 		}
-		if writeErr := os.WriteFile(outPath, []byte(output), 0o644); writeErr != nil {
+		if writeErr := os.WriteFile(outPath, stdout.Bytes(), 0o644); writeErr != nil {
 			return fmt.Errorf("writing output to %s: %w", probe.OutputPath, writeErr)
 		}
-	}
-
-	if err != nil {
-		return fmt.Errorf("command failed: %w (output: %s)", err, output)
 	}
 
 	return nil
@@ -95,7 +108,14 @@ func runProbe(ctx context.Context, repoRoot string, probe config.ProbeConfig) er
 // Collect gathers evidence from probes, runtime/test/config files, and
 // repository state (file list, configs, git diff).
 func Collect(ctx context.Context, repoRoot string, cfg *config.Config, runProbes bool) (*EvidenceBundle, error) {
-	if runProbes {
+	if runProbes && cfg != nil {
+		for _, probe := range cfg.Evidence.Probes {
+			if probe.OutputPath != "" {
+				if protected, _ := cfg.IsProtectedPath(repoRoot, probe.OutputPath); protected {
+					return nil, fmt.Errorf("probe %q output_path %q targets a protected path", probe.Name, probe.OutputPath)
+				}
+			}
+		}
 		if err := RunProbes(ctx, repoRoot, cfg.Evidence.Probes); err != nil {
 			return nil, err
 		}
@@ -297,12 +317,14 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 
 	stdout, err := runGitCommand(ctx, repoRoot, "status", "--porcelain")
 	if err != nil {
+		diff["error"] = err.Error()
 		return diff, nil
 	}
 
 	var changedFiles, stagedFiles, unstagedFiles []string
-	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	lines := strings.Split(strings.TrimRight(stdout, "\r\n"), "\n")
 	for _, line := range lines {
+		line = strings.TrimRight(line, "\r")
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
@@ -316,6 +338,11 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 
 		if idx := strings.Index(file, " -> "); idx >= 0 {
 			file = file[idx+4:]
+		}
+		if strings.HasPrefix(file, `"`) && strings.HasSuffix(file, `"`) {
+			if unquoted, uerr := strconv.Unquote(file); uerr == nil {
+				file = unquoted
+			}
 		}
 
 		changedFiles = append(changedFiles, file)
@@ -331,8 +358,18 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 	diff["staged_files"] = stagedFiles
 	diff["unstaged_files"] = unstagedFiles
 
-	unstagedPatch, _ := runGitCommand(ctx, repoRoot, "diff")
-	stagedPatch, _ := runGitCommand(ctx, repoRoot, "diff", "--cached")
+	var gitErrors []string
+	unstagedPatch, err := runGitCommand(ctx, repoRoot, "diff")
+	if err != nil {
+		gitErrors = append(gitErrors, err.Error())
+	}
+	stagedPatch, err := runGitCommand(ctx, repoRoot, "diff", "--cached")
+	if err != nil {
+		gitErrors = append(gitErrors, err.Error())
+	}
+	if len(gitErrors) > 0 {
+		diff["error"] = strings.Join(gitErrors, "; ")
+	}
 
 	var patch strings.Builder
 	if stagedPatch != "" {
@@ -479,7 +516,10 @@ func decodeTestFile(data []byte) (any, error) {
 			if err == io.EOF {
 				break
 			}
-			break
+			if len(values) == 0 {
+				break
+			}
+			return nil, fmt.Errorf("decoding NDJSON test file after %d item(s): %w", len(values), err)
 		}
 		values = append(values, v)
 	}

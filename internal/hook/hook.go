@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/rserva/intentguard/internal/config"
-	"gopkg.in/yaml.v3"
+	"github.com/rserva/intentguard/internal/intent"
 )
 
 // PreToolUseInput is the Antigravity PreToolUse hook payload read from stdin.
@@ -35,21 +35,240 @@ type PreToolUseOutput struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// humanOnlyCommandRe matches invocations of the human-only escalation and
-// sealing subcommands (intentguard approve|reject|lock), including a
-// .exe suffix and path prefixes such as ./bin/intentguard.exe.
-var humanOnlyCommandRe = regexp.MustCompile(`(?i)\bintentguard(?:\.exe)?\s+(approve|reject|lock)\b`)
+// humanOnlySubcommands lists the IntentGuard subcommands reserved for human
+// reviewers. Agents must never invoke them.
+var humanOnlySubcommands = map[string]bool{
+	"approve": true,
+	"reject":  true,
+	"lock":    true,
+}
+
+// isHumanOnlyCommand reports whether command invokes one of the human-only
+// IntentGuard subcommands (approve, reject, lock). The command is split into
+// chained and piped segments and each segment is tokenized, so global flags,
+// environment assignments, `env`/`command` wrappers, path prefixes such as
+// ./bin/intentguard.exe, and `go run` invocations of the IntentGuard source
+// tree cannot hide the subcommand.
+func isHumanOnlyCommand(command string) bool {
+	for _, segment := range splitCommandSegments(command) {
+		if isHumanOnlyTokens(tokenizeShellWords(segment)) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitCommandSegments splits a shell command into segments on the chaining
+// and piping operators (newline, ;, &&, ||, and |) while respecting single and
+// double quotes and backslash escapes. Empty segments are dropped.
+func splitCommandSegments(command string) []string {
+	var segments []string
+	var current strings.Builder
+	var quote rune
+	escaped := false
+
+	runes := []rune(command)
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		if escaped {
+			current.WriteRune(ch)
+			escaped = false
+			continue
+		}
+		if quote == 0 && ch == '\\' {
+			escaped = true
+			current.WriteRune(ch)
+			continue
+		}
+		if quote == 0 && (ch == '\'' || ch == '"') {
+			quote = ch
+			current.WriteRune(ch)
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			current.WriteRune(ch)
+			continue
+		}
+		if ch == '\n' || ch == ';' || ch == '|' || ch == '&' {
+			segments = append(segments, current.String())
+			current.Reset()
+			continue
+		}
+		current.WriteRune(ch)
+	}
+	segments = append(segments, current.String())
+
+	out := make([]string, 0, len(segments))
+	for _, s := range segments {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// tokenizeShellWords splits a shell segment into words, honouring single and
+// double quotes plus backslash escaping outside single quotes.
+func tokenizeShellWords(segment string) []string {
+	var tokens []string
+	var current strings.Builder
+	started := false
+	quote := rune(0)
+
+	runes := []rune(segment)
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		switch {
+		case quote == 0 && ch == '\\':
+			started = true
+			if i+1 < len(runes) {
+				current.WriteRune(runes[i+1])
+				i++
+			} else {
+				current.WriteRune(ch)
+			}
+		case quote == 0 && (ch == '\'' || ch == '"'):
+			quote = ch
+			started = true
+		case quote != 0 && ch == quote:
+			quote = 0
+		case quote == 0 && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'):
+			if started {
+				tokens = append(tokens, current.String())
+				current.Reset()
+				started = false
+			}
+		default:
+			current.WriteRune(ch)
+			started = true
+		}
+	}
+	if started {
+		tokens = append(tokens, current.String())
+	}
+	return tokens
+}
+
+// isHumanOnlyTokens inspects the tokenized words of a single command segment
+// and reports whether they invoke a human-only IntentGuard subcommand.
+func isHumanOnlyTokens(tokens []string) bool {
+	idx := 0
+	for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+		idx++
+	}
+	for idx < len(tokens) && (strings.EqualFold(tokens[idx], "env") || strings.EqualFold(tokens[idx], "command")) {
+		idx++
+		for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+			idx++
+		}
+	}
+	if idx >= len(tokens) {
+		return false
+	}
+
+	cmdBase := strings.ToLower(filepath.Base(strings.ReplaceAll(tokens[idx], "\\", "/")))
+	idx++
+
+	switch cmdBase {
+	case "intentguard", "intentguard.exe":
+		return hasHumanOnlySubcommand(tokens, idx)
+	case "go":
+		if idx >= len(tokens) || !strings.EqualFold(tokens[idx], "run") {
+			return false
+		}
+		idx = skipGoRunFlags(tokens, idx+1)
+		if idx >= len(tokens) {
+			return false
+		}
+		if !strings.Contains(strings.ToLower(tokens[idx]), "intentguard") {
+			return false
+		}
+		return hasHumanOnlySubcommand(tokens, idx+1)
+	}
+	return false
+}
+
+// skipGoRunFlags advances past `go run` build flags, including the flags that
+// take a separate value such as -tags and -ldflags.
+func skipGoRunFlags(tokens []string, idx int) int {
+	for idx < len(tokens) {
+		tok := tokens[idx]
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		if strings.Contains(tok, "=") {
+			idx++
+			continue
+		}
+		switch strings.ToLower(tok) {
+		case "-tags", "-compiler", "-gcflags", "-ldflags", "-toolexec", "-asmflags", "-buildmode", "-mod", "-modfile", "-overlay":
+			idx += 2
+		default:
+			idx++
+		}
+	}
+	return idx
+}
+
+// hasHumanOnlySubcommand advances past IntentGuard global flags and reports
+// whether the following subcommand token is human-only.
+func hasHumanOnlySubcommand(tokens []string, idx int) bool {
+	for idx < len(tokens) {
+		tok := tokens[idx]
+		if tok == "--" {
+			idx++
+			break
+		}
+		if !strings.HasPrefix(tok, "-") {
+			break
+		}
+		lower := strings.ToLower(tok)
+		if strings.Contains(lower, "=") {
+			idx++
+			continue
+		}
+		if lower == "--repo" || lower == "-repo" {
+			idx += 2
+			continue
+		}
+		idx++
+	}
+	if idx >= len(tokens) {
+		return false
+	}
+	return humanOnlySubcommands[strings.ToLower(tokens[idx])]
+}
+
+// isEnvAssignment reports whether tok is a leading KEY=VAL environment
+// assignment such as INTENTGUARD_HOME=/srv.
+func isEnvAssignment(tok string) bool {
+	eq := strings.Index(tok, "=")
+	if eq <= 0 {
+		return false
+	}
+	key := tok[:eq]
+	if key[0] >= '0' && key[0] <= '9' {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if c == '_' {
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 // mutatingRe matches shell constructs that mutate files or state. It is
 // matched case-insensitively on Windows by lowercasing the command first.
 var mutatingRe = regexp.MustCompile(`(>>|>|\bset-content\b|\badd-content\b|\bout-file\b|\bremove-item\b|\bmove-item\b|\bcopy-item\b|\brename-item\b|\bnew-item\b|\brm\s|\bmv\s|\bcp\s|\btee\s|sed -i|git checkout --|git restore|\bdel\s|\berase\s)`)
-
-// intentScopeDoc is a minimal view of an intent document used to map a
-// protected target path back to the intent that owns it.
-type intentScopeDoc struct {
-	ID    string   `yaml:"id"`
-	Scope []string `yaml:"scope"`
-}
 
 // EvaluatePreToolUse inspects a PreToolUse tool call and decides whether it
 // should be allowed, denied, or escalated to a human. Protected IntentGuard
@@ -103,6 +322,14 @@ func EvaluatePreToolUse(repoRoot string, cfg *config.Config, input PreToolUseInp
 // resolves the repository root, evaluates the tool call, and writes the
 // compact decision JSON to stdout.
 func HandlePreToolUse(stdin io.Reader, stdout io.Writer) error {
+	return HandlePreToolUseWithRepo("", stdin, stdout)
+}
+
+// HandlePreToolUseWithRepo behaves like HandlePreToolUse but honours an
+// explicit repository override. When repoFlag is non-empty it is used as the
+// starting point for repository discovery before falling back to the payload
+// CWD, the first workspace path, and the process working directory.
+func HandlePreToolUseWithRepo(repoFlag string, stdin io.Reader, stdout io.Writer) error {
 	data, err := io.ReadAll(stdin)
 	if err != nil {
 		return fmt.Errorf("reading hook input: %w", err)
@@ -113,7 +340,7 @@ func HandlePreToolUse(stdin io.Reader, stdout io.Writer) error {
 		return fmt.Errorf("parsing hook input: %w", err)
 	}
 
-	repoRoot, err := resolveRepoRoot(&input)
+	repoRoot, err := resolveRepoRootWithOverride(repoFlag, &input)
 	if err != nil {
 		return err
 	}
@@ -135,17 +362,15 @@ func HandlePreToolUse(stdin io.Reader, stdout io.Writer) error {
 	return nil
 }
 
-// InstallGitHooks writes a POSIX sh pre-commit hook into <repoRoot>/.git/hooks
-// that runs `intentguard check-lock` and `intentguard verify --skip-agent`.
-// It returns the path of the written hook file.
+// InstallGitHooks writes a POSIX sh pre-commit hook into the repository's git
+// hooks directory that runs `intentguard check-lock` and
+// `intentguard verify --skip-agent`. It supports both a normal .git directory
+// and a .git file that points at a linked worktree or submodule gitdir. It
+// returns the path of the written hook file.
 func InstallGitHooks(repoRoot string) (string, error) {
-	gitDir := filepath.Join(repoRoot, ".git")
-	info, err := os.Stat(gitDir)
+	gitDir, err := resolveGitDir(repoRoot)
 	if err != nil {
-		return "", fmt.Errorf("not a git repository (no .git at %s): %w", gitDir, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("%s exists but is not a directory", gitDir)
+		return "", err
 	}
 
 	hooksDir := filepath.Join(gitDir, "hooks")
@@ -154,11 +379,61 @@ func InstallGitHooks(repoRoot string) (string, error) {
 	}
 
 	hookPath := filepath.Join(hooksDir, "pre-commit")
+	if existing, rerr := os.ReadFile(hookPath); rerr == nil {
+		if !strings.Contains(string(existing), "# IntentGuard pre-commit hook") {
+			return "", fmt.Errorf("refusing to overwrite existing non-IntentGuard pre-commit hook at %s", hookPath)
+		}
+	} else if !os.IsNotExist(rerr) {
+		return "", fmt.Errorf("reading %s: %w", hookPath, rerr)
+	}
+
 	if err := os.WriteFile(hookPath, []byte(preCommitHookScript), 0o755); err != nil {
 		return "", fmt.Errorf("writing %s: %w", hookPath, err)
 	}
 
 	return hookPath, nil
+}
+
+// resolveGitDir returns the git directory for repoRoot. When <repoRoot>/.git
+// is a regular file its `gitdir: <path>` line is parsed and resolved relative
+// to repoRoot when it is not already absolute.
+func resolveGitDir(repoRoot string) (string, error) {
+	gitPath := filepath.Join(repoRoot, ".git")
+	info, err := os.Stat(gitPath)
+	if err != nil {
+		return "", fmt.Errorf("not a git repository (no .git at %s): %w", gitPath, err)
+	}
+	if info.IsDir() {
+		return gitPath, nil
+	}
+
+	data, err := os.ReadFile(gitPath)
+	if err != nil {
+		return "", fmt.Errorf("reading %s: %w", gitPath, err)
+	}
+
+	gitDir := ""
+	for _, line := range strings.Split(string(data), "\n") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if strings.HasPrefix(trimmed, "gitdir:") {
+			gitDir = strings.TrimSpace(strings.TrimPrefix(trimmed, "gitdir:"))
+			break
+		}
+	}
+	if gitDir == "" {
+		return "", fmt.Errorf("%s is not a directory and contains no `gitdir:` entry", gitPath)
+	}
+
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoRoot, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	info, err = os.Stat(gitDir)
+	if err != nil || !info.IsDir() {
+		return "", fmt.Errorf("resolved gitdir %s is not a directory", gitDir)
+	}
+	return gitDir, nil
 }
 
 const preCommitHookScript = `#!/bin/sh
@@ -182,9 +457,28 @@ fi
 "$IG" verify --skip-agent
 `
 
-// resolveRepoRoot determines the repository root from the hook input, trying
-// CWD first, then the first workspace path, then the current working directory.
+// resolveRepoRoot determines the repository root from the hook input.
 func resolveRepoRoot(input *PreToolUseInput) (string, error) {
+	return resolveRepoRootWithOverride("", input)
+}
+
+// resolveRepoRootWithOverride determines the repository root for a hook
+// invocation. When repoFlag is non-empty it is tried first, falling back to its
+// absolute form when it does not itself locate a repository. Otherwise the
+// payload CWD is tried first, then the first workspace path, then the current
+// working directory.
+func resolveRepoRootWithOverride(repoFlag string, input *PreToolUseInput) (string, error) {
+	if flag := strings.TrimSpace(repoFlag); flag != "" {
+		if root, err := config.FindRepoRoot(flag); err == nil {
+			return root, nil
+		}
+		if abs, aerr := filepath.Abs(flag); aerr == nil {
+			if root, rerr := config.FindRepoRoot(abs); rerr == nil {
+				return root, nil
+			}
+		}
+	}
+
 	candidates := make([]string, 0, 3)
 	if strings.TrimSpace(input.CWD) != "" {
 		candidates = append(candidates, input.CWD)
@@ -203,12 +497,25 @@ func resolveRepoRoot(input *PreToolUseInput) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("could not locate intentguard.yaml or .git from cwd=%q workspace=%v", input.CWD, input.WorkspacePaths)
+	return "", fmt.Errorf("could not locate intentguard.yaml or .git from repo=%q cwd=%q workspace=%v", repoFlag, input.CWD, input.WorkspacePaths)
 }
 
 // checkTargetPath returns a blocked decision when targetPath is protected.
+// Both the literal path and its symlink-resolved equivalent are checked so a
+// symlink pointing at a protected file cannot be used to bypass the guard.
 func checkTargetPath(repoRoot string, cfg *config.Config, targetPath string) (PreToolUseOutput, bool) {
 	protected, pattern := cfg.IsProtectedPath(repoRoot, targetPath)
+
+	resolved := ""
+	if !protected {
+		if r, ok := resolveSymlinkPath(repoRoot, targetPath); ok && r != "" {
+			if p, pat := cfg.IsProtectedPath(repoRoot, r); p {
+				protected = true
+				pattern = pat
+				resolved = r
+			}
+		}
+	}
 	if !protected {
 		return PreToolUseOutput{}, false
 	}
@@ -227,13 +534,64 @@ func checkTargetPath(repoRoot string, cfg *config.Config, targetPath string) (Pr
 			"and stop for human approval.",
 		rel, pattern, intentID, rel,
 	)
+	if resolved != "" {
+		reason += fmt.Sprintf(" (path resolves through a symlink to %q)", resolved)
+	}
 	return PreToolUseOutput{Decision: cfg.Hook.Mode, Reason: reason}, true
+}
+
+// resolveSymlinkPath resolves symlinks for targetPath relative to repoRoot.
+// When the path itself cannot be resolved (for example because it does not
+// exist yet), the nearest existing ancestor directory is resolved and the
+// remaining relative suffix is re-appended, so a symlinked directory leading
+// to a protected file is still detected.
+func resolveSymlinkPath(repoRoot string, targetPath string) (string, bool) {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return "", false
+	}
+
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(repoRoot, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		return resolved, true
+	}
+
+	abs := candidate
+	var missing []string
+	for {
+		if _, err := os.Lstat(abs); err == nil {
+			break
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return "", false
+		}
+		missing = append(missing, filepath.Base(abs))
+		abs = parent
+	}
+
+	resolvedParent, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		resolvedParent = filepath.Join(resolvedParent, missing[i])
+	}
+	if resolvedParent == candidate {
+		return "", false
+	}
+	return resolvedParent, true
 }
 
 // checkCommand returns a blocked decision when a shell command invokes a
 // human-only IntentGuard subcommand or mutates protected files.
 func checkCommand(repoRoot string, cfg *config.Config, command string) (PreToolUseOutput, bool) {
-	if humanOnlyCommandRe.MatchString(command) {
+	if isHumanOnlyCommand(command) {
 		return PreToolUseOutput{
 			Decision: "deny",
 			Reason: "IntentGuard blocked this command: `intentguard approve`, `intentguard reject`, and " +
@@ -330,33 +688,27 @@ func findReferencedProtected(command string, refs []string) (string, bool) {
 	return "", false
 }
 
-// findIntentID scans the configured intents directory for an active intent
-// whose scope matches relPath, returning its ID or a placeholder.
+// findIntentID scans the configured intents directory for an intent that owns
+// relPath, returning its ID or a placeholder. An intent owns a path when the
+// intent document itself lives at that path, when one of its checks targets
+// that path as a policy file, or when one of its scope globs matches it.
 func findIntentID(cfg *config.Config, repoRoot, relPath string) string {
-	dir := filepath.Join(repoRoot, filepath.FromSlash(cfg.IntentsDir))
-	entries, err := os.ReadDir(dir)
+	docs, err := intent.LoadAll(repoRoot, cfg.IntentsDir)
 	if err != nil {
 		return "<intent-id>"
 	}
 
-	for _, entry := range entries {
-		if entry.IsDir() {
+	for _, doc := range docs {
+		if doc == nil || strings.TrimSpace(doc.ID) == "" {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext != ".yaml" && ext != ".yml" {
-			continue
+		if sameRepoPath(doc.FilePath, relPath) {
+			return doc.ID
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		var doc intentScopeDoc
-		if err := yaml.Unmarshal(data, &doc); err != nil {
-			continue
-		}
-		if strings.TrimSpace(doc.ID) == "" {
-			continue
+		for _, c := range doc.Checks {
+			if sameRepoPath(c.Policy, relPath) {
+				return doc.ID
+			}
 		}
 		for _, scope := range doc.Scope {
 			if config.MatchGlob(scope, relPath) {
@@ -366,6 +718,22 @@ func findIntentID(cfg *config.Config, repoRoot, relPath string) string {
 	}
 
 	return "<intent-id>"
+}
+
+// sameRepoPath compares two repository-relative paths, normalizing slashes and
+// stripping a leading "./". Comparison is case-insensitive on Windows.
+func sameRepoPath(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	a = strings.TrimPrefix(filepath.ToSlash(a), "./")
+	b = strings.TrimPrefix(filepath.ToSlash(b), "./")
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // lookupArg retrieves a string argument by key, falling back to a

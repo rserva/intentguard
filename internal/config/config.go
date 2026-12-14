@@ -104,6 +104,38 @@ func Load(repoRoot string) (*Config, error) {
 		return nil, fmt.Errorf("%s: invalid hook mode %q: must be \"deny\" or \"force_ask\"", path, cfg.Hook.Mode)
 	}
 
+	// Validate schema version.
+	if cfg.Version <= 0 {
+		return nil, fmt.Errorf("%s: version must be >= 1", path)
+	}
+
+	// Validate required repo-relative paths.
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"intents_dir", cfg.IntentsDir},
+		{"lockfile", cfg.Lockfile},
+		{"proposals_dir", cfg.ProposalsDir},
+		{"audit_log", cfg.AuditLog},
+	} {
+		if strings.TrimSpace(field.val) == "" {
+			return nil, fmt.Errorf("%s: %s must not be empty", path, field.name)
+		}
+		rel, ok := NormalizeRelPath(repoRoot, field.val)
+		if !ok || rel == "" || rel == "." {
+			return nil, fmt.Errorf("%s: %s must be a path inside the repository: %q", path, field.name, field.val)
+		}
+	}
+
+	// Validate agent reviewer backend.
+	switch cfg.AgentReviewer.Backend {
+	case "", "mock", "openai-compat", "command":
+		// valid
+	default:
+		return nil, fmt.Errorf("%s: invalid agent_reviewer.backend %q: must be \"\", \"mock\", \"openai-compat\" or \"command\"", path, cfg.AgentReviewer.Backend)
+	}
+
 	return cfg, nil
 }
 
@@ -138,7 +170,11 @@ func FindRepoRoot(startDir string) (string, error) {
 // slashes. The boolean return is true when the result is inside repoRoot
 // (or equal to "."), and false when the path escapes the repository.
 func NormalizeRelPath(repoRoot, targetPath string) (string, bool) {
-	repoRoot = filepath.Clean(repoRoot)
+	if absRoot, err := filepath.Abs(repoRoot); err == nil {
+		repoRoot = absRoot
+	} else {
+		repoRoot = filepath.Clean(repoRoot)
+	}
 
 	var abs string
 	if filepath.IsAbs(targetPath) {
@@ -156,7 +192,7 @@ func NormalizeRelPath(repoRoot, targetPath string) (string, bool) {
 	rel = strings.TrimPrefix(rel, "./")
 
 	// Reject paths that escape the repository root.
-	if rel == ".." || strings.HasPrefix(rel, "../") {
+	if rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
 		return "", false
 	}
 
@@ -182,6 +218,9 @@ func MatchGlobWithGOOS(pattern, relPath, goos string) bool {
 		relPath = strings.ToLower(relPath)
 	}
 
+	pattern = strings.ReplaceAll(pattern, "\\", "/")
+	relPath = strings.ReplaceAll(relPath, "\\", "/")
+
 	pattern = strings.TrimPrefix(pattern, "./")
 	relPath = strings.TrimPrefix(relPath, "./")
 
@@ -195,6 +234,13 @@ func MatchGlobWithGOOS(pattern, relPath, goos string) bool {
 func matchSegments(pattern, path []string) bool {
 	if len(pattern) == 0 {
 		return len(path) == 0
+	}
+
+	// Collapse consecutive "**" segments to avoid exponential backtracking.
+	if pattern[0] == "**" {
+		for len(pattern) > 1 && pattern[1] == "**" {
+			pattern = pattern[1:]
+		}
 	}
 
 	// ** matches zero or more path segments.

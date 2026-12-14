@@ -260,11 +260,10 @@ intentguard reject  <id> --reviewer <name> --reason "intent is correct; fix the 
 
 ### 5.3 After approval
 
-Only after `approve`:
+`intentguard approve` applies the proposed content to the target path and re-seals `intent.lock.json` automatically. After `approve` succeeds:
 
-1. Apply the approved content to the target path.
-2. Re-run `intentguard lock --approver <name> --reason "<proposal id> applied"`.
-3. Re-run `intentguard verify --probes` from Section 3.
+1. Run `intentguard check-lock` to confirm the lockfile is clean.
+2. Re-run `intentguard verify --probes` from Section 3.
 
 An `open` or `rejected` proposal is **not** permission to edit a protected path.
 
@@ -301,7 +300,7 @@ ESCALATE
     Missing: no test fixture for multi-currency carts; rubric criterion 3 undecidable.
 
 PROPOSALS
-  IG-2024-0007 (open) — policies/intents.cel — awaiting human approval
+  PROP-20260101-120000-a1b2 (open) — policies/intents.cel — awaiting human approval
 ```
 
 For machine consumption, use `intentguard verify --probes --format json` and merge your agent findings into that structure.

@@ -64,7 +64,11 @@ func renderText(w io.Writer, rep *check.VerifyReport) error {
 			fmt.Fprintf(&b, "    %s\n", res.Summary)
 		}
 		for _, v := range res.Violations {
-			fmt.Fprintf(&b, "    - %s:%d\n", v.File, v.Line)
+			if v.Line > 0 {
+				fmt.Fprintf(&b, "    - %s:%d\n", v.File, v.Line)
+			} else {
+				fmt.Fprintf(&b, "    - %s\n", v.File)
+			}
 			if v.Claim != "" {
 				fmt.Fprintf(&b, "        claim: %s\n", v.Claim)
 			}
@@ -124,7 +128,11 @@ func renderMarkdown(w io.Writer, rep *check.VerifyReport) error {
 			}
 			fmt.Fprintf(&b, "### %s / %s\n\n", res.IntentID, res.CheckID)
 			for _, v := range res.Violations {
-				fmt.Fprintf(&b, "- `%s:%d`", v.File, v.Line)
+				if v.Line > 0 {
+					fmt.Fprintf(&b, "- `%s:%d`", v.File, v.Line)
+				} else {
+					fmt.Fprintf(&b, "- `%s`", v.File)
+				}
 				if v.Claim != "" {
 					fmt.Fprintf(&b, " — %s", escapeMarkdown(v.Claim))
 				}
@@ -143,6 +151,8 @@ func renderMarkdown(w io.Writer, rep *check.VerifyReport) error {
 
 func escapeMarkdown(s string) string {
 	s = strings.ReplaceAll(s, "|", "\\|")
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
 	return s
 }

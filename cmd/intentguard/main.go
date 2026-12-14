@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -54,7 +53,10 @@ func main() {
 }
 
 func run(args []string) int {
-	repoFlag, rest := extractRepoFlag(args)
+	repoFlag, rest, err := extractRepoFlag(args)
+	if err != nil {
+		return fail(err)
+	}
 	if len(rest) == 0 {
 		printUsage(os.Stdout)
 		return 0
@@ -94,26 +96,69 @@ func run(args []string) int {
 	}
 }
 
-func extractRepoFlag(args []string) (string, []string) {
+// valueTakingFlags lists subcommand flags that consume the next argument as
+// their value. A --repo/-repo token appearing in that position is the value of
+// the preceding flag (e.g. `--rationale "--repo"`), not the global repo flag.
+var valueTakingFlags = map[string]bool{
+	"--rationale":        true,
+	"--proposed-content": true,
+	"--proposed-file":    true,
+	"--note":             true,
+	"--reason":           true,
+	"--by":               true,
+	"--approver":         true,
+	"--reviewer":         true,
+	"--target":           true,
+	"--intent":           true,
+	"--format":           true,
+	"--agent-backend":    true,
+	"--id":               true,
+}
+
+func extractRepoFlag(args []string) (string, []string, error) {
 	var repo string
 	remaining := make([]string, 0, len(args))
+	terminated := false
+	pendingValue := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+
+		// Everything after a bare `--` is positional: never treat it as a flag.
+		if terminated {
+			remaining = append(remaining, arg)
+			continue
+		}
+
+		// This argument is the value of the preceding value-taking flag, so it
+		// must be passed through untouched even if it looks like --repo.
+		if pendingValue {
+			pendingValue = false
+			remaining = append(remaining, arg)
+			continue
+		}
+
 		switch {
+		case arg == "--":
+			terminated = true
+			remaining = append(remaining, arg)
 		case arg == "--repo" || arg == "-repo":
-			if i+1 < len(args) {
-				repo = args[i+1]
-				i++
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requires a directory path", arg)
 			}
+			repo = args[i+1]
+			i++
 		case strings.HasPrefix(arg, "--repo="):
 			repo = strings.TrimPrefix(arg, "--repo=")
 		case strings.HasPrefix(arg, "-repo="):
 			repo = strings.TrimPrefix(arg, "-repo=")
+		case valueTakingFlags[arg]:
+			pendingValue = true
+			remaining = append(remaining, arg)
 		default:
 			remaining = append(remaining, arg)
 		}
 	}
-	return repo, remaining
+	return repo, remaining, nil
 }
 
 func resolveRepoRoot(repoFlag string) (string, error) {
@@ -392,6 +437,10 @@ func cmdPropose(repoFlag string, args []string) int {
 		return 1
 	}
 
+	if strings.TrimSpace(*proposedFile) != "" && strings.TrimSpace(*proposedContent) != "" {
+		return fail(fmt.Errorf("--proposed-file and --proposed-content are mutually exclusive"))
+	}
+
 	var content string
 	if strings.TrimSpace(*proposedFile) != "" {
 		data, err := os.ReadFile(*proposedFile)
@@ -448,6 +497,14 @@ func cmdProposals(repoFlag string, args []string) int {
 			}
 			id = rest[1]
 		default:
+			if strings.HasPrefix(rest[0], "-") {
+				fmt.Fprintf(os.Stderr, "intentguard: unknown flag %q for proposals\n", rest[0])
+				return 1
+			}
+			if !strings.HasPrefix(rest[0], "PROP-") {
+				fmt.Fprintf(os.Stderr, "intentguard: unknown proposals subcommand or invalid ID %q (expected list|show <id>)\n", rest[0])
+				return 1
+			}
 			action = "show"
 			id = rest[0]
 		}
@@ -630,7 +687,7 @@ func cmdHook(repoFlag string, args []string) int {
 		return 1
 	}
 
-	if err := hook.HandlePreToolUse(os.Stdin, os.Stdout); err != nil {
+	if err := hook.HandlePreToolUseWithRepo(repoFlag, os.Stdin, os.Stdout); err != nil {
 		return fail(err)
 	}
 	return 0
@@ -674,6 +731,3 @@ func firstArg(args []string) string {
 	}
 	return ""
 }
-
-var _ = json.Marshal
-var _ = sort.Strings

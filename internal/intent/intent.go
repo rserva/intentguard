@@ -11,26 +11,28 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rserva/intentguard/internal/config"
 )
 
 // JourneyStep is a single step of a journey intent.
 type JourneyStep struct {
-	ID      string `yaml:"id"`
-	Actor   string `yaml:"actor"`
-	Action  string `yaml:"action"`
-	Expects string `yaml:"expects"`
+	ID      string `yaml:"id" json:"id"`
+	Actor   string `yaml:"actor" json:"actor"`
+	Action  string `yaml:"action" json:"action"`
+	Expects string `yaml:"expects" json:"expects"`
 }
 
 // CheckSpec is a single verification check attached to an intent.
 type CheckSpec struct {
-	ID          string `yaml:"id"`
-	Engine      string `yaml:"engine"`
-	Policy      string `yaml:"policy"`
-	Expr        string `yaml:"expr"`
-	Query       string `yaml:"query"`
-	Description string `yaml:"description"`
-	Rubric      string `yaml:"rubric"`
-	MockExpect  string `yaml:"mock_expect"`
+	ID          string `yaml:"id" json:"id"`
+	Engine      string `yaml:"engine" json:"engine"`
+	Policy      string `yaml:"policy" json:"policy"`
+	Expr        string `yaml:"expr" json:"expr"`
+	Query       string `yaml:"query" json:"query"`
+	Description string `yaml:"description" json:"description"`
+	Rubric      string `yaml:"rubric" json:"rubric"`
+	MockExpect  string `yaml:"mock_expect" json:"mock_expect"`
 }
 
 // IntentDoc is a parsed intent document: YAML frontmatter plus markdown body.
@@ -150,6 +152,15 @@ func LoadAll(repoRoot, intentsDir string) ([]*IntentDoc, error) {
 // fields, policy file existence, check ID uniqueness), and that journey
 // intents only reference invariants present in the loaded set.
 func ValidateAll(repoRoot string, docs []*IntentDoc) error {
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return fmt.Errorf("resolving repository root: %w", err)
+	}
+	resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		resolvedRepo = absRepo
+	}
+
 	byID := make(map[string]*IntentDoc, len(docs))
 	for _, doc := range docs {
 		if doc == nil {
@@ -211,9 +222,22 @@ func ValidateAll(repoRoot string, docs []*IntentDoc) error {
 			}
 
 			if c.Policy != "" {
-				policyPath := filepath.Join(repoRoot, filepath.FromSlash(c.Policy))
+				if filepath.IsAbs(c.Policy) {
+					return fmt.Errorf("intent %s check %s: policy path must be relative: %s", doc.ID, c.ID, c.Policy)
+				}
+				relPolicy, ok := config.NormalizeRelPath(repoRoot, c.Policy)
+				if !ok {
+					return fmt.Errorf("intent %s check %s: policy path escapes repository: %s", doc.ID, c.ID, c.Policy)
+				}
+				policyPath := filepath.Join(repoRoot, filepath.FromSlash(relPolicy))
 				if _, err := os.Stat(policyPath); err != nil {
 					return fmt.Errorf("intent %s check %s: policy file not found: %s", doc.ID, c.ID, c.Policy)
+				}
+				resolvedPolicy, err := filepath.EvalSymlinks(policyPath)
+				if err == nil {
+					if _, ok := config.NormalizeRelPath(resolvedRepo, resolvedPolicy); !ok {
+						return fmt.Errorf("intent %s check %s: policy path resolves outside repository via symlink: %s", doc.ID, c.ID, c.Policy)
+					}
 				}
 			}
 		}
@@ -224,8 +248,12 @@ func ValidateAll(repoRoot string, docs []*IntentDoc) error {
 			continue
 		}
 		for _, inv := range doc.Invariants {
-			if _, ok := byID[inv]; !ok {
+			ref, ok := byID[inv]
+			if !ok {
 				return fmt.Errorf("journey %s: references unknown invariant %q", doc.ID, inv)
+			}
+			if ref.Kind != "invariant" {
+				return fmt.Errorf("journey %s: invariant reference %q has kind %q (must be invariant)", doc.ID, inv, ref.Kind)
 			}
 		}
 	}

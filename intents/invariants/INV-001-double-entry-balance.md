@@ -44,10 +44,11 @@ observable artifact these rules are checked against; the Go sources under
 places in the ledger where the total quantity of money is allowed to change,
 and they exist precisely so that rule 3 above can hold without exception.
 
-- `system:cash_in` is the **mint** leg. When a deposit occurs, value enters
-  the system through this account.
-- `system:treasury` is the **burn** leg. When value leaves the system, it is
-  absorbed here.
+- `system:treasury` is the **primary mint/burn** leg. When a deposit occurs,
+  value enters the user ledger by debiting `system:treasury`; when value is
+  withdrawn or settled out, it is reconciled here.
+- `system:cash_in` is an optional **alternate funding source** with the same
+  system-account semantics.
 
 Because these accounts are the system's balance sheet against the outside
 world, their balances are *expected* to be negative — a negative treasury

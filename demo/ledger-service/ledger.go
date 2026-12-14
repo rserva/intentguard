@@ -488,7 +488,7 @@ func (l *Ledger) depositLocked(idempotencyKey, actor, accountID string, amount i
 		return nil, fmt.Errorf("%w: got %d", ErrInvalidAmount, amount)
 	}
 
-	fingerprint := fingerprintOf(OperationDeposit, accountID, strconv.FormatInt(amount, 10))
+	fingerprint := fingerprintOf(OperationDeposit, actor, accountID, strconv.FormatInt(amount, 10))
 	if replay, err := l.replayLocked(idempotencyKey, OperationDeposit, fingerprint); err != nil {
 		return nil, err
 	} else if replay != nil {
@@ -536,7 +536,7 @@ func (l *Ledger) transferLocked(idempotencyKey, actor, fromID, toID string, amou
 		return nil, false, fmt.Errorf("%w: got %d", ErrInvalidAmount, amount)
 	}
 
-	fingerprint := fingerprintOf(OperationTransfer, fromID, toID, strconv.FormatInt(amount, 10))
+	fingerprint := fingerprintOf(OperationTransfer, actor, fromID, toID, strconv.FormatInt(amount, 10))
 	if replay, err := l.replayLocked(idempotencyKey, OperationTransfer, fingerprint); err != nil {
 		return nil, false, err
 	} else if replay != nil {
@@ -582,7 +582,7 @@ func (l *Ledger) refundLocked(idempotencyKey, actor, txID string) (*Transaction,
 		return nil, fmt.Errorf("%w: transaction id must not be empty", ErrTransactionNotFound)
 	}
 
-	fingerprint := fingerprintOf(OperationRefund, txID)
+	fingerprint := fingerprintOf(OperationRefund, actor, txID)
 	if replay, err := l.replayLocked(idempotencyKey, OperationRefund, fingerprint); err != nil {
 		return nil, err
 	} else if replay != nil {
@@ -621,16 +621,36 @@ func (l *Ledger) refundLocked(idempotencyKey, actor, txID string) (*Transaction,
 }
 
 func (l *Ledger) applyEntriesLocked(entries []Entry) error {
+	// math.MaxInt64 / math.MinInt64 spelled out locally so no extra import is needed.
+	const (
+		maxInt64 = int64(^uint64(0) >> 1) // math.MaxInt64
+		minInt64 = -maxInt64 - 1          // math.MinInt64
+	)
+
+	updated := make(map[string]Account, len(entries))
+
+	// First pass: compute tentative balances without touching the ledger.
 	for _, e := range entries {
-		acct, ok := l.accounts[e.AccountID]
+		acct, ok := updated[e.AccountID]
 		if !ok {
-			return fmt.Errorf("%w: %q", ErrAccountNotFound, e.AccountID)
+			acct, ok = l.accounts[e.AccountID]
+			if !ok {
+				return fmt.Errorf("%w: %q", ErrAccountNotFound, e.AccountID)
+			}
+		}
+		if (e.Delta > 0 && acct.Balance > maxInt64-e.Delta) || (e.Delta < 0 && acct.Balance < minInt64-e.Delta) {
+			return fmt.Errorf("%w: account %q balance overflow", ErrInvalidAmount, e.AccountID)
 		}
 		acct.Balance += e.Delta
 		if !acct.SystemAccount && acct.Balance < 0 {
 			return fmt.Errorf("%w: account %q would hold %d", ErrNegativeUserBalance, e.AccountID, acct.Balance)
 		}
-		l.accounts[e.AccountID] = acct
+		updated[e.AccountID] = acct
+	}
+
+	// Second pass: commit only after every entry validated successfully.
+	for id, acct := range updated {
+		l.accounts[id] = acct
 	}
 	return nil
 }

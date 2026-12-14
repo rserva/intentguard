@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/rserva/intentguard/internal/check"
+	"github.com/rserva/intentguard/internal/config"
 	"github.com/rserva/intentguard/internal/evidence"
 	"github.com/rserva/intentguard/internal/intent"
 	"github.com/open-policy-agent/opa/v1/rego"
@@ -30,15 +31,67 @@ var packageRe = regexp.MustCompile(`(?m)^package\s+([\w.]+)`)
 // Evaluate runs the Rego policy specified in spec against the evidence bundle.
 func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec intent.CheckSpec, bundle *evidence.EvidenceBundle) (check.CheckResult, error) {
 	result := check.CheckResult{
-		IntentID:    doc.ID,
-		IntentTitle: doc.Title,
-		IntentKind:  doc.Kind,
-		CheckID:     spec.ID,
-		Engine:      "rego",
-		Severity:    doc.Severity,
+		Engine:   "rego",
+		CheckID:  spec.ID,
+	}
+	if doc != nil {
+		result.IntentID = doc.ID
+		result.IntentTitle = doc.Title
+		result.IntentKind = doc.Kind
+		result.Severity = doc.Severity
+	}
+	if result.Severity == "" {
+		result.Severity = "error"
 	}
 
-	policyPath := filepath.Join(e.RepoRoot, spec.Policy)
+	if strings.TrimSpace(spec.Policy) == "" {
+		result.Status = check.StatusError
+		result.Summary = "no policy file specified for rego check"
+		return result, nil
+	}
+
+	// Confine the policy path inside the repository root.
+	if filepath.IsAbs(spec.Policy) {
+		result.Status = check.StatusError
+		result.Summary = fmt.Sprintf("policy path must be relative to the repository root: %s", spec.Policy)
+		return result, nil
+	}
+
+	policyRel := spec.Policy
+	if e.RepoRoot != "" {
+		rel, ok := config.NormalizeRelPath(e.RepoRoot, spec.Policy)
+		if !ok {
+			result.Status = check.StatusError
+			result.Summary = fmt.Sprintf("policy path %q is outside the repository root", spec.Policy)
+			return result, nil
+		}
+		policyRel = rel
+	}
+
+	policyPath := filepath.Join(e.RepoRoot, policyRel)
+
+	// Guard against symlink escapes: the fully resolved policy path must still
+	// live inside the fully resolved repository root.
+	if e.RepoRoot != "" {
+		absRepo, absErr := filepath.Abs(e.RepoRoot)
+		if absErr != nil {
+			result.Status = check.StatusError
+			result.Summary = fmt.Sprintf("failed to resolve repository root %s: %v", e.RepoRoot, absErr)
+			return result, nil
+		}
+		resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+		if err != nil {
+			resolvedRepo = absRepo
+		}
+		if resolvedPolicy, err := filepath.EvalSymlinks(policyPath); err == nil {
+			if _, ok := config.NormalizeRelPath(resolvedRepo, resolvedPolicy); !ok {
+				result.Status = check.StatusError
+				result.Summary = fmt.Sprintf("policy path %q resolves outside the repository root via symlink", spec.Policy)
+				return result, nil
+			}
+		}
+	}
+
 	policySource, err := os.ReadFile(policyPath)
 	if err != nil {
 		result.Status = check.StatusError
@@ -57,14 +110,21 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 		query = "data." + pkg + ".deny"
 	}
 
+	evidenceMap := map[string]any{}
+	if bundle != nil {
+		evidenceMap = bundle.ToMap()
+	}
+
 	input := map[string]any{
-		"evidence": bundle.ToMap(),
-		"intent":   check.IntentToMap(doc),
+		"evidence": evidenceMap,
+	}
+	if doc != nil {
+		input["intent"] = check.IntentToMap(doc)
 	}
 
 	r := rego.New(
 		rego.Query(query),
-		rego.Module(spec.Policy, string(policySource)),
+		rego.Module(policyRel, string(policySource)),
 		rego.Input(input),
 	)
 
@@ -90,8 +150,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 			result.Status = check.StatusFail
 			result.Summary = "allow query returned no result (access denied)"
 		} else {
-			result.Status = check.StatusPass
-			result.Summary = "policy produced no violations"
+			result.Status = check.StatusError
+			result.Summary = fmt.Sprintf("policy query %q produced undefined result — verify package and rule name", query)
 		}
 		return result, nil
 	}
@@ -118,6 +178,17 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 			}
 		}
 	case []any:
+		if isAllow {
+			if len(v) > 0 {
+				result.Status = check.StatusPass
+				result.Summary = fmt.Sprintf("allow query returned %d permitted item(s)", len(v))
+			} else {
+				result.Status = check.StatusFail
+				result.Summary = "allow query returned empty list"
+			}
+			return result, nil
+		}
+
 		if len(v) == 0 {
 			result.Status = check.StatusPass
 			result.Summary = "policy produced no violations"
@@ -130,7 +201,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 			}
 		}
 	default:
-		result.Status = check.StatusFail
+		result.Status = check.StatusError
 		result.Summary = fmt.Sprintf("unexpected policy result type: %T", val)
 	}
 

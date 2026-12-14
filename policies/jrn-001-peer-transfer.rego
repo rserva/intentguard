@@ -14,6 +14,7 @@ expected_step_ids := {
 expected_final_balances := {
 	"alice": 1000,
 	"bob": 0,
+	"system:treasury": -1000,
 }
 
 traces := input.evidence.runtime.journey_traces
@@ -61,21 +62,10 @@ deny contains msg if {
 }
 
 deny contains msg if {
-	bal := object.get(traces.final_balances, "alice", -1)
-	not bal == 1000
-	msg := sprintf("JRN-001: expected final balance for alice == 1000 after transfer + refund, got %v", [bal])
-}
-
-deny contains msg if {
-	bal := object.get(traces.final_balances, "bob", -1)
-	not bal == 0
-	msg := sprintf("JRN-001: expected final balance for bob == 0 after transfer + refund, got %v", [bal])
-}
-
-deny contains msg if {
 	some account, expected in expected_final_balances
-	not traces.final_balances[account] == expected
-	msg := sprintf("JRN-001: final balance mismatch for %v: expected %v, got %v", [account, expected, traces.final_balances[account]])
+	bal := object.get(traces.final_balances, account, null)
+	not bal == expected
+	msg := sprintf("JRN-001: final balance mismatch for %v: expected %v, got %v", [account, expected, bal])
 }
 
 deny contains msg if {
@@ -110,8 +100,20 @@ deny contains msg if {
 }
 
 deny contains msg if {
+	not is_array(traces.transfers)
+	msg := "JRN-001: journey_traces.transfers must be an array of transfers"
+}
+
+deny contains msg if {
+	count([t | some t in traces.transfers; object.get(t, "retried", false) != true]) != 1
+	msg := sprintf("JRN-001: exactly one non-retried transfer must be recorded in journey_traces.transfers, got %v", [count([t | some t in traces.transfers; object.get(t, "retried", false) != true])])
+}
+
+deny contains msg if {
 	some step in traces.steps
 	step.step_id == "step-4-retry-transfer"
-	not step.details.tx_id == "tx-000002"
-	msg := sprintf("JRN-001: retried transfer must resolve to the original tx-000002, got %v", [step.details.tx_id])
+	some original in traces.steps
+	original.step_id == "step-3-transfer"
+	not step.details.tx_id == original.details.tx_id
+	msg := sprintf("JRN-001: retried transfer must resolve to the original step-3-transfer tx_id %v, got %v", [original.details.tx_id, step.details.tx_id])
 }
