@@ -509,7 +509,13 @@ func checkTargetPath(repoRoot string, cfg *config.Config, targetPath string) (Pr
 	resolved := ""
 	if !protected {
 		if r, ok := resolveSymlinkPath(repoRoot, targetPath); ok && r != "" {
-			if p, pat := cfg.IsProtectedPath(repoRoot, r); p {
+			checkRoot := repoRoot
+			if absRoot, err := filepath.Abs(repoRoot); err == nil {
+				if resolvedRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+					checkRoot = resolvedRoot
+				}
+			}
+			if p, pat := cfg.IsProtectedPath(checkRoot, r); p {
 				protected = true
 				pattern = pat
 				resolved = r

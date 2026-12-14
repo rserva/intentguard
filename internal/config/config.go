@@ -183,7 +183,26 @@ func NormalizeRelPath(repoRoot, targetPath string) (string, bool) {
 		abs = filepath.Clean(filepath.Join(repoRoot, targetPath))
 	}
 
-	rel, err := filepath.Rel(repoRoot, abs)
+	if rel, ok := relWithinRoot(repoRoot, abs); ok {
+		return rel, true
+	}
+
+	// Fall back to symlink-aware resolution, but only for absolute paths.
+	if filepath.IsAbs(targetPath) {
+		if resolvedRoot, ok := resolveExistingPrefix(repoRoot); ok {
+			if resolvedAbs, ok := resolveExistingPrefix(abs); ok {
+				return relWithinRoot(resolvedRoot, resolvedAbs)
+			}
+		}
+	}
+
+	return "", false
+}
+
+// relWithinRoot returns the slash-separated path of abs relative to root,
+// reporting false when abs escapes root.
+func relWithinRoot(root, abs string) (string, bool) {
+	rel, err := filepath.Rel(root, abs)
 	if err != nil {
 		return "", false
 	}
@@ -197,6 +216,36 @@ func NormalizeRelPath(repoRoot, targetPath string) (string, bool) {
 	}
 
 	return rel, true
+}
+
+// resolveExistingPrefix walks up from path until it reaches an existing
+// ancestor, resolves symlinks there, and re-appends the missing segments.
+func resolveExistingPrefix(path string) (string, bool) {
+	cur := filepath.Clean(path)
+
+	var missing []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
+
+	resolved, err := filepath.EvalSymlinks(cur)
+	if err != nil {
+		return "", false
+	}
+
+	for i := len(missing) - 1; i >= 0; i-- {
+		resolved = filepath.Join(resolved, missing[i])
+	}
+
+	return resolved, true
 }
 
 // MatchGlob reports whether relPath matches the glob pattern.
@@ -216,10 +265,12 @@ func MatchGlobWithGOOS(pattern, relPath, goos string) bool {
 	if goos == "windows" {
 		pattern = strings.ToLower(pattern)
 		relPath = strings.ToLower(relPath)
+		// Windows paths may use backslashes; POSIX filenames may not.
+		relPath = strings.ReplaceAll(relPath, "\\", "/")
 	}
 
+	// Normalize patterns on every OS so Windows-authored globs still match.
 	pattern = strings.ReplaceAll(pattern, "\\", "/")
-	relPath = strings.ReplaceAll(relPath, "\\", "/")
 
 	pattern = strings.TrimPrefix(pattern, "./")
 	relPath = strings.TrimPrefix(relPath, "./")
