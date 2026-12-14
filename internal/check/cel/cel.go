@@ -3,6 +3,7 @@ package celcheck
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -88,14 +89,36 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 						elem := it.Next()
 						switch v := elem.(type) {
 						case types.Int:
-							total += int64(v)
+							iv := int64(v)
+							if (iv > 0 && total > math.MaxInt64-iv) || (iv < 0 && total < math.MinInt64-iv) {
+								return types.NewErr("sum() int64 overflow")
+							}
+							total += iv
 						case types.Uint:
-							total += int64(v)
+							if uint64(v) > math.MaxInt64 {
+								return types.NewErr("sum() uint exceeds int64 range: %v", v)
+							}
+							uv := int64(v)
+							if uv > 0 && total > math.MaxInt64-uv {
+								return types.NewErr("sum() int64 overflow")
+							}
+							total += uv
 						case types.Double:
-							if float64(int64(v)) != float64(v) {
+							f := float64(v)
+							if math.IsNaN(f) || math.IsInf(f, 0) {
+								return types.NewErr("sum() requires finite numeric elements, got %v", v)
+							}
+							if f >= 9223372036854775808.0 || f < -9223372036854775808.0 {
+								return types.NewErr("sum() double exceeds int64 range: %v", v)
+							}
+							if math.Trunc(f) != f {
 								return types.NewErr("sum() requires integer elements, got fractional %v", v)
 							}
-							total += int64(v)
+							dv := int64(f)
+							if dv > 0 && total > math.MaxInt64-dv {
+								return types.NewErr("sum() int64 overflow")
+							}
+							total += dv
 						default:
 							return types.NewErr("sum() requires numeric elements, got %T", elem)
 						}
@@ -118,7 +141,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 		return res, nil
 	}
 
-	prg, err := env.Program(ast)
+	prg, err := env.Program(ast, cel.InterruptCheckFrequency(100))
 	if err != nil {
 		res.Status = check.StatusError
 		res.Summary = fmt.Sprintf("creating CEL program from %s: %v", source, err)
@@ -141,7 +164,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 		"intent":   check.IntentToMap(doc),
 	}
 
-	out, _, evalErr := prg.Eval(vars)
+	out, _, evalErr := prg.ContextEval(ctx, vars)
 	if evalErr != nil {
 		res.Status = check.StatusError
 		res.Summary = fmt.Sprintf("evaluating CEL expression from %s: %v", source, evalErr)
@@ -257,6 +280,18 @@ func (e *Evaluator) resolveExpression(spec intent.CheckSpec) (string, string, er
 			return "", "", fmt.Errorf("cel check %q: policy %s does not name a file inside the repository", spec.ID, spec.Policy)
 		}
 		policyPath = filepath.Join(e.RepoRoot, filepath.FromSlash(rel))
+
+		resolvedRepo, resolveErr := filepath.EvalSymlinks(e.RepoRoot)
+		if resolveErr != nil {
+			return "", "", fmt.Errorf("cel check %q: resolving repository root %s: %w", spec.ID, e.RepoRoot, resolveErr)
+		}
+		resolvedPolicy, resolveErr := filepath.EvalSymlinks(policyPath)
+		if resolveErr != nil {
+			return "", "", fmt.Errorf("cel check %q: resolving policy %s: %w", spec.ID, spec.Policy, resolveErr)
+		}
+		if _, ok := config.NormalizeRelPath(resolvedRepo, resolvedPolicy); !ok {
+			return "", "", fmt.Errorf("cel check %q: policy %s escapes the repository root %s via symlink", spec.ID, spec.Policy, e.RepoRoot)
+		}
 	}
 
 	data, err := os.ReadFile(policyPath)
@@ -268,17 +303,53 @@ func (e *Evaluator) resolveExpression(spec intent.CheckSpec) (string, string, er
 }
 
 // stripHashComments removes lines whose first non-space character is '#'.
-// CEL's native '//' comments are preserved untouched.
+// CEL's native '//' comments are preserved untouched. Stripped comment lines
+// are replaced with an empty line so that reported line numbers still match
+// the original source. Lines that fall inside a triple-quoted string literal
+// (''' or """) are never treated as comments.
 func stripHashComments(src string) string {
 	lines := strings.Split(src, "\n")
 	out := make([]string, 0, len(lines))
+	inString := ""
 	for _, line := range lines {
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+		startedInString := inString != ""
+		if !startedInString && strings.HasPrefix(strings.TrimSpace(line), "#") {
+			out = append(out, "")
 			continue
 		}
 		out = append(out, line)
+		inString = scanTripleQuotes(line, inString)
 	}
 	return strings.Join(out, "\n")
+}
+
+// scanTripleQuotes walks a single source line, tracking whether it is inside a
+// triple-quoted string literal, and returns the updated literal state (empty
+// when the line leaves no literal open).
+func scanTripleQuotes(line, state string) string {
+	for i := 0; i < len(line); {
+		if state != "" {
+			if strings.HasPrefix(line[i:], state) {
+				i += len(state)
+				state = ""
+				continue
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(line[i:], `"""`) {
+			state = `"""`
+			i += len(state)
+			continue
+		}
+		if strings.HasPrefix(line[i:], "'''") {
+			state = "'''"
+			i += len(state)
+			continue
+		}
+		i++
+	}
+	return state
 }
 
 // violationFile prefers the intent document path, falling back to the policy.

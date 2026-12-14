@@ -2,7 +2,7 @@
 
 **IntentGuard keeps human-written intent honest.**
 
-Intent documents live in `intents/` as reviewed prose — **Invariants** ("money is never a float") and **User Journeys** ("a deposit settles to the available balance"). Each intent is backed by an executable check in **CEL**, **Rego (OPA v1)**, or an **Independent Agent Reviewer**, evaluated against a real **Evidence Bundle** captured from the running system, the test suite, and the repository diff.
+Intent documents live in `intents/**/*.md` as reviewed Markdown with YAML frontmatter — **Invariants** ("money is never a float") and **User Journeys** ("a deposit settles to the available balance"). Each intent is backed by an executable check in **CEL**, **Rego (OPA v1)**, or an **Independent Agent Reviewer**, evaluated against a real **Evidence Bundle** captured from the running system, the test suite, and the repository diff.
 
 When an agent (or a human) needs to change protected intent, policy, or lock material, IntentGuard does not let it slide. It opens a **proposal**, blocks the write through the **Antigravity `PreToolUse` hook**, and gates the change behind an explicit **human `approve` / `reject`**. A SHA-256 **tamper lock** proves nothing protected drifted silently.
 
@@ -18,7 +18,7 @@ Agents are fast at writing code and unreliable at preserving *why* the code look
 
 | Problem | IntentGuard answer |
 | --- | --- |
-| Intent lives in chat history and gets lost | Prose intents committed as YAML in `intents/`, owned and reviewed like code |
+| Intent lives in chat history and gets lost | Prose intents committed as Markdown with YAML frontmatter in `intents/**/*.md`, owned and reviewed like code |
 | "It passes" is unfalsifiable | Every check runs against captured evidence: runtime probes, test artifacts, repo configs, and the git diff |
 | Agents quietly rewrite the rules they're judged by | Protected paths are hash-locked; edits require a proposal and a human decision |
 
@@ -27,9 +27,10 @@ Agents are fast at writing code and unreliable at preserving *why* the code look
 ## Architecture
 
 ```
-  intents/*.yaml
+  intents/**/*.md
   INV-001  INV-002  INV-003  JRN-001
   kind: invariant | journey
+  YAML frontmatter + Markdown prose
             |
             v
   +-----------------------------------------------------------------+
@@ -81,7 +82,7 @@ internal/report/          text / json / markdown output
 demo/ledger-service/      runnable demo system
 ```
 
-**Module:** `github.com/rserva/intentguard` · **Go:** 1.24+
+**Module:** `github.com/rserva/intentguard` · **Go:** 1.27+
 **Dependencies:** `cel.dev/cel-go/cel`, `github.com/open-policy-agent/opa/v1/rego`, `gopkg.in/yaml.v3`
 
 ---
@@ -138,6 +139,7 @@ hook:
   mode: deny            # deny | force_ask
 
 evidence:
+  # Example probe + glob configuration — replace the command and patterns with your own.
   probes:
     - name: ledger-health
       command: "go run ./cmd/ledger-service probe"
@@ -177,7 +179,10 @@ Values are normalized through a JSON round-trip with `UseNumber()`: whole number
 
 ## Intent Documents
 
-```yaml
+Each intent is a Markdown file under `intents/**/*.md`: a YAML frontmatter block delimited by `---` carries the machine-readable metadata and checks, and the Markdown body carries the human-readable prose.
+
+```markdown
+---
 kind: invariant
 id: INV-001
 title: Ledger postings always balance
@@ -193,11 +198,20 @@ checks:
     engine: cel
     expr: "evidence.runtime.entries.all(e, e.debits.sum() == e.credits.sum())"
     description: "All journal entries balance."
+---
+
+# Ledger postings always balance
+
+For every journal entry, the sum of debits must equal the sum of credits.
+
+This invariant is evaluated against every entry captured in the evidence bundle; the
+`checks` block above is what the CEL engine runs.
 ```
 
 Journeys add ordered steps, each with an actor, an action, and an expectation:
 
-```yaml
+```markdown
+---
 kind: journey
 id: JRN-001
 title: A deposit settles to the available balance
@@ -210,9 +224,17 @@ steps:
     actor: ledger
     action: settle deposit
     expects: "available_balance increases by the deposit amount"
+---
+
+# A deposit settles to the available balance
+
+A customer submits a deposit. The ledger records it as pending, then settles it so the
+available balance increases by the deposit amount.
+
+Steps are ordered; each one names an actor, an action, and what must be true afterwards.
 ```
 
-**Fields:** `kind` (`invariant` | `journey`), `id`, `title`, `status` (`active` | `draft` | `deprecated`), `severity` (`error` | `warn`, default `error`), `owners`, `scope`, `invariants`, `steps`, `checks`.
+**Fields (YAML frontmatter):** `kind` (`invariant` | `journey`), `id`, `title`, `status` (`active` | `draft` | `deprecated`), `severity` (`error` | `warn`, default `error`), `owners`, `scope`, `invariants`, `steps`, `checks`. The Markdown body is free-form prose that the Independent Agent Reviewer reads alongside the evidence bundle.
 
 ---
 
@@ -258,26 +280,25 @@ When a check fails because the *intent* is wrong — not the code — the correc
 # 1. Propose a change to a protected file
 intentguard propose \
   --intent INV-002 \
-  --target policies/inv-002.rego \
+  --target policies/inv-002-idempotency.rego \
   --rationale "Settlement window moved from 24h to 12h per product decision" \
-  --proposed-file ./inv-002.rego.new \
+  --proposed-file ./inv-002-idempotency.rego.new \
   --by "alice"
 
 # 2. Review what's open
 intentguard proposals
-intentguard proposals show prop-2025-0001
+intentguard proposals show PROP-20260101-120000-a1b2
 
 # 3. Decide
-intentguard approve prop-2025-0001 --approver "@rserva" --note "Matches product spec v3"
-intentguard reject  prop-2025-0002 --reviewer "@rserva" --reason "Breaks INV-001 balance guarantee"
-
-# 4. Re-baseline the lock once the change is merged
-intentguard lock --approver "@rserva" --reason "INV-002 policy update approved"
+intentguard approve PROP-20260101-120000-a1b2 --approver "@rserva" --note "Matches product spec v3"
+intentguard reject  PROP-20260101-120001-c3d4 --reviewer "@rserva" --reason "Breaks INV-001 balance guarantee"
 ```
 
-Each proposal is written as `<proposals_dir>/<id>.json` (machine-readable, includes `base_sha256`, `proposed_content`, and a `diff_preview`) and `<proposals_dir>/<id>.md` (human-readable review copy). Every `propose`, `approve`, and `reject` appends a JSON line to `audit_log`.
+Proposal ids look like `PROP-20260101-120000-a1b2` — `PROP-<UTC date>-<UTC time>-<random suffix>`. Each proposal is written as `<proposals_dir>/<id>.json` (machine-readable, includes `base_sha256`, `proposed_content`, and a `diff_preview`) and `<proposals_dir>/<id>.md` (human-readable review copy). Every `propose`, `approve`, and `reject` appends a JSON line to `audit_log`.
 
 Approvals are bound to the base hash: if the target file changed after the proposal was written, the approval is stale and will not silently apply.
+
+`intentguard approve` finishes the job for you: it writes the proposed content to the target file, records the approval on the proposal, and re-seals `intent.lock.json` with the new hashes — there is no separate re-baseline step. `intentguard lock --approver <name> --reason <msg>` is only needed when a human edits protected material by hand, outside the proposal flow, and wants to re-baseline the lockfile.
 
 ---
 
@@ -320,10 +341,10 @@ Writes `.git/hooks/pre-commit`, which runs `check-lock` and `verify` before any 
 
 | Intent | Engine | What it proves |
 | --- | --- | --- |
-| **INV-001** | `cel` | Every journal entry balances — debits equal credits across all captured runtime entries |
-| **INV-002** | `rego` | Settled entries are immutable — a Rego policy query over the repo diff rejects any mutation of committed ledger rows |
-| **INV-003** | `agent` | Money is never represented as a float — a rubric-driven reviewer inspects the diff and the runtime evidence for lossy numeric types |
-| **JRN-001** | `rego` + `cel` | The deposit journey holds: Rego confirms the settlement path exists in the repo, CEL confirms the runtime available balance actually increased |
+| **INV-001** | `cel` | Every transaction has at least two non-zero entries that sum to zero, and no non-system account holds a negative balance (`policies/inv-001-balance.cel`) |
+| **INV-002** | `rego` | OpenAPI `/transfers` and `/refunds` declare a required `Idempotency-Key` header, and runtime traces prove replayed keys return the original `tx_id` without duplicate writes (`policies/inv-002-idempotency.rego`) |
+| **INV-003** | `agent` | The Independent Agent Reviewer verifies error propagation and non-bypassable mutation guards in `demo/ledger-service/ledger.go` |
+| **JRN-001** | `rego` + `cel` | End-to-end peer transfer, idempotent retry, and refund journey passes all 6 steps and reconciles final balances (`policies/jrn-001-peer-transfer.rego` + inline CEL) |
 
 Run it:
 
@@ -331,7 +352,7 @@ Run it:
 intentguard verify --probes --format markdown
 ```
 
-Probe artifacts land in `demo/ledger-service/artifacts/` and are picked up by the `runtime_globs` / `test_globs` patterns.
+Probe and journey artifacts land in `demo/ledger-service/artifacts/` and are picked up by the `runtime_globs` / `test_globs` patterns.
 
 ---
 
@@ -339,16 +360,18 @@ Probe artifacts land in `demo/ledger-service/artifacts/` and are picked up by th
 
 | Command | Purpose |
 | --- | --- |
-| `list` | List loaded intents, engines, and statuses |
-| `check-lock` | Verify protected paths against `intent.lock.json` |
-| `lock --approver <name> --reason <msg>` | Re-baseline the lockfile |
-| `verify [--probes] [--skip-agent] [--agent-backend <b>] [--format text\|json\|markdown]` | Capture evidence and run all checks |
+| `list [--repo <dir>]` | List loaded intents, engines, and statuses |
+| `check-lock [--repo <dir>]` | Verify protected paths against `intent.lock.json` |
+| `lock [--repo <dir>] --approver <name> --reason <msg>` | Re-baseline the lockfile |
+| `verify [--repo <dir>] [--probes] [--skip-agent] [--agent-backend <b>] [--format text\|json\|markdown] [--skip-lock]` | Capture evidence and run all checks |
 | `propose --intent <id> --target <path> --rationale <msg> [--proposed-file <f> \| --proposed-content <s>] [--by <name>]` | Open a change proposal |
 | `proposals [list\|show <id>]` | List or inspect proposals |
-| `approve <id> --approver <name> [--note <msg>]` | Approve a proposal |
+| `approve <id> --approver <name> [--note <msg>]` | Approve a proposal — writes the target file and re-seals the lock |
 | `reject <id> --reviewer <name> --reason <msg>` | Reject a proposal |
 | `hook pre-tool-use` | Antigravity `PreToolUse` hook (stdin JSON → stdout decision) |
 | `install-hooks` | Write `.git/hooks/pre-commit` |
+
+`--repo <dir>` points IntentGuard at a different repository root (default: the current working directory). `--skip-lock` runs the checks without the leading tamper-lock verification.
 
 ### Exit Codes
 
@@ -362,7 +385,7 @@ Probe artifacts land in `demo/ledger-service/artifacts/` and are picked up by th
 
 ## Path Normalization
 
-Intent docs, proposals, evidence bundles, and glob matching all use **forward slashes** (`filepath.ToSlash`), with `./` stripped and paths run through `filepath.Clean`. On Windows (`runtime.GOOS == "windows"`), path comparisons and glob matching are **case-insensitive**, so `Intents/INV-001.yaml` and `intents/inv-001.yaml` resolve to the same protected file.
+Intent docs, proposals, evidence bundles, and glob matching all use **forward slashes** (`filepath.ToSlash`), with `./` stripped and paths run through `filepath.Clean`. On Windows (`runtime.GOOS == "windows"`), path comparisons and glob matching are **case-insensitive**, so `Intents/INV-001.md` and `intents/inv-001.md` resolve to the same protected file.
 
 Globstar is supported throughout: `intents/**`, `policies/**`, `*.json`, and `demo/**/artifacts/*.json` all match as expected.
 

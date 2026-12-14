@@ -350,6 +350,62 @@ func TestDoubleEntryAndNonNegativeBalances(t *testing.T) {
 	assertGlobalInvariants(t, l.Snapshot())
 }
 
+func TestAtomicRollbackOnFailedRefund(t *testing.T) {
+	const (
+		alice = "acct-alice"
+		bob   = "acct-bob"
+		carol = "acct-carol"
+	)
+
+	l := NewLedger()
+	if l == nil {
+		t.Fatal("NewLedger returned nil")
+	}
+
+	for _, acct := range []string{alice, bob, carol} {
+		if err := l.CreateAccount(acct); err != nil {
+			t.Fatalf("create account %q: %v", acct, err)
+		}
+	}
+
+	if _, err := l.Deposit("idem-deposit-alice", "tester", alice, 1000); err != nil {
+		t.Fatalf("deposit into %q: %v", alice, err)
+	}
+
+	tx1, _, err := l.Transfer("idem-transfer-1", "tester", alice, bob, 350)
+	if err != nil {
+		t.Fatalf("transfer %q -> %q: %v", alice, bob, err)
+	}
+
+	// Drain bob so the reversal of tx1 (bob -350) would push him negative.
+	if _, _, err := l.Transfer("idem-drain-bob", "tester", bob, carol, 350); err != nil {
+		t.Fatalf("drain %q -> %q: %v", bob, carol, err)
+	}
+
+	assertBalance(t, l.Snapshot(), alice, 650)
+	assertBalance(t, l.Snapshot(), bob, 0)
+	assertBalance(t, l.Snapshot(), carol, 350)
+
+	_, err = l.Refund("idem-refund-fail", "tester", tx1.ID)
+	if err == nil {
+		t.Fatal("expected refund of tx1 to fail, got nil error")
+	}
+	if !errors.Is(err, ErrNegativeUserBalance) {
+		t.Fatalf("expected error wrapping ErrNegativeUserBalance, got %v", err)
+	}
+
+	// Nothing may have been committed: alice must not have been credited +350.
+	assertBalance(t, l.Snapshot(), alice, 650)
+	assertBalance(t, l.Snapshot(), bob, 0)
+	assertBalance(t, l.Snapshot(), carol, 350)
+
+	if got := findTransaction(t, l.Snapshot(), tx1.ID); got.ReversedTxID != "" {
+		t.Errorf("tx1 should not be reversed after failed refund: got ReversedTxID %q", got.ReversedTxID)
+	}
+
+	assertGlobalInvariants(t, l.Snapshot())
+}
+
 func TestEmitDemoEvidence(t *testing.T) {
 	l := NewLedger()
 	if l == nil {

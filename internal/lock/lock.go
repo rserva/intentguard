@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -63,7 +64,19 @@ var skipDirs = map[string]bool{
 func ComputeProtectedFiles(repoRoot string, cfg *config.Config) (map[string]FileEntry, error) {
 	files := make(map[string]FileEntry)
 
-	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		absRepo = repoRoot
+	}
+
+	resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		resolvedRepo = absRepo
+	}
+
+	lockRel, lockOK := config.NormalizeRelPath(repoRoot, cfg.Lockfile)
+
+	err = filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -81,7 +94,7 @@ func ComputeProtectedFiles(repoRoot string, cfg *config.Config) (map[string]File
 		}
 
 		// Exclude the lockfile itself to prevent self-hash cycles.
-		if relPath == cfg.Lockfile {
+		if relPath == cfg.Lockfile || (lockOK && (relPath == lockRel || (runtime.GOOS == "windows" && strings.EqualFold(relPath, lockRel)))) {
 			return nil
 		}
 
@@ -95,14 +108,9 @@ func ComputeProtectedFiles(repoRoot string, cfg *config.Config) (map[string]File
 			if err != nil {
 				return fmt.Errorf("resolving symlink %s: %w", relPath, err)
 			}
-			if _, ok := config.NormalizeRelPath(repoRoot, resolved); !ok {
+			if _, ok := config.NormalizeRelPath(resolvedRepo, resolved); !ok {
 				return fmt.Errorf("protected symlink %s escapes repository (%s)", relPath, resolved)
 			}
-		}
-
-		info, err := d.Info()
-		if err != nil {
-			return fmt.Errorf("stat %s: %w", path, err)
 		}
 
 		data, err := os.ReadFile(path)
@@ -115,7 +123,7 @@ func ComputeProtectedFiles(repoRoot string, cfg *config.Config) (map[string]File
 		files[relPath] = FileEntry{
 			SHA256: hex.EncodeToString(hash[:]),
 			Kind:   inferKind(relPath),
-			Size:   info.Size(),
+			Size:   int64(len(data)),
 		}
 
 		return nil
@@ -244,6 +252,8 @@ func Seal(repoRoot string, cfg *config.Config, approver, reason string) (*Lockfi
 	if err != nil {
 		return nil, fmt.Errorf("marshaling lockfile: %w", err)
 	}
+
+	data = append(data, '\n')
 
 	lockPath := filepath.Join(repoRoot, cfg.Lockfile)
 

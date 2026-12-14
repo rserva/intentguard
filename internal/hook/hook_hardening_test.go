@@ -211,3 +211,113 @@ func TestEvaluatePreToolUseAllowsUnprotectedPath(t *testing.T) {
 
 	assertAllowed(t, out, "internal/hook/hook.go")
 }
+
+// TestEvaluatePreToolUseAllowsCheckLockAndSkipLockAndProposeRationale verifies
+// that non-escalating subcommands and flags are allowed while a chained
+// human-only approve is still denied.
+func TestEvaluatePreToolUseAllowsCheckLockAndSkipLockAndProposeRationale(t *testing.T) {
+	cfg := hardeningTestConfig(t)
+	cfg.Hook.Mode = "deny"
+
+	allowed := []string{
+		"intentguard check-lock",
+		"intentguard verify --skip-lock",
+		`intentguard propose --intent INV-001 --target intents/INV-001.md --rationale "fix lock and approve wording" --proposed-content "x"`,
+	}
+	for _, command := range allowed {
+		out := EvaluatePreToolUse(t.TempDir(), cfg, runCommandInput(command))
+		assertAllowed(t, out, command)
+	}
+
+	command := "echo ok && intentguard --repo . approve PROP-1"
+	out := EvaluatePreToolUse(t.TempDir(), cfg, runCommandInput(command))
+	assertDenied(t, out, command)
+}
+
+// TestCheckTargetPathBlocksNewFileUnderSymlinkedDir verifies that a new file
+// written through a symlinked directory leading to a protected path is denied.
+func TestCheckTargetPathBlocksNewFileUnderSymlinkedDir(t *testing.T) {
+	repoRoot := t.TempDir()
+
+	intentsDir := filepath.Join(repoRoot, "intents", "invariants")
+	if err := os.MkdirAll(intentsDir, 0o755); err != nil {
+		t.Fatalf("creating intents directory: %v", err)
+	}
+
+	linkDir := filepath.Join(repoRoot, "linkdir")
+	if err := os.Symlink(intentsDir, linkDir); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	cfg := hardeningTestConfig(t)
+	cfg.Hook.Mode = "deny"
+	cfg.IntentsDir = "intents"
+	cfg.ProtectedPaths = []string{
+		filepath.ToSlash(filepath.Join("intents", "invariants", "*")),
+		"intents/**",
+	}
+
+	command := filepath.Join("linkdir", "new-invariant.md")
+	out := EvaluatePreToolUse(repoRoot, cfg, writeCommandInput(command))
+
+	if out.Decision != "deny" {
+		t.Fatalf("expected decision %q for new file under symlinked dir, got %q (reason=%q)", "deny", out.Decision, out.Reason)
+	}
+}
+
+// TestInstallGitHooksRefusesOverwriteNonIntentGuardHook verifies that
+// InstallGitHooks refuses to overwrite an existing non-IntentGuard pre-commit
+// hook and preserves its contents.
+func TestInstallGitHooksRefusesOverwriteNonIntentGuardHook(t *testing.T) {
+	repoRoot := t.TempDir()
+
+	gitDir := filepath.Join(repoRoot, ".git")
+	hooksDir := filepath.Join(gitDir, "hooks")
+	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
+		t.Fatalf("creating hooks directory: %v", err)
+	}
+
+	hookPath := filepath.Join(hooksDir, "pre-commit")
+	original := "#!/bin/sh\necho custom\n"
+	if err := os.WriteFile(hookPath, []byte(original), 0o755); err != nil {
+		t.Fatalf("writing existing hook: %v", err)
+	}
+
+	if _, err := InstallGitHooks(repoRoot); err == nil {
+		t.Fatal("expected InstallGitHooks to refuse overwriting a non-IntentGuard hook")
+	}
+
+	data, err := os.ReadFile(hookPath)
+	if err != nil {
+		t.Fatalf("reading hook after refusal: %v", err)
+	}
+	if string(data) != original {
+		t.Fatalf("expected existing hook to be preserved, got %q", string(data))
+	}
+}
+
+// TestInstallGitHooksSupportsWorktreeGitdirFile verifies that InstallGitHooks
+// resolves a .git file pointing at a linked worktree gitdir and writes the
+// pre-commit hook into that resolved directory.
+func TestInstallGitHooksSupportsWorktreeGitdirFile(t *testing.T) {
+	repoRoot := t.TempDir()
+
+	worktreeDir := filepath.Join(repoRoot, ".git-worktree")
+	if err := os.MkdirAll(worktreeDir, 0o755); err != nil {
+		t.Fatalf("creating worktree gitdir: %v", err)
+	}
+
+	gitPath := filepath.Join(repoRoot, ".git")
+	if err := os.WriteFile(gitPath, []byte("gitdir: .git-worktree\n"), 0o644); err != nil {
+		t.Fatalf("writing .git file: %v", err)
+	}
+
+	if _, err := InstallGitHooks(repoRoot); err != nil {
+		t.Fatalf("InstallGitHooks returned an error: %v", err)
+	}
+
+	hookPath := filepath.Join(worktreeDir, "hooks", "pre-commit")
+	if _, err := os.Stat(hookPath); err != nil {
+		t.Fatalf("expected pre-commit hook at %s: %v", hookPath, err)
+	}
+}

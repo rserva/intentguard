@@ -200,6 +200,147 @@ func TestApproveProposalRollsBackWhenSealFails(t *testing.T) {
 	if string(got) != string(original) {
 		t.Fatalf("target not rolled back: got %q, want %q", string(got), string(original))
 	}
+
+	restored, err := GetProposal(repo, cfg, p.ID)
+	if err != nil {
+		t.Fatalf("GetProposal after rollback: %v", err)
+	}
+	if restored.Status != "open" {
+		t.Fatalf("proposal status not rolled back: got %q, want %q", restored.Status, "open")
+	}
+	if restored.ReviewedBy != "" {
+		t.Fatalf("reviewed_by not rolled back: got %q, want empty", restored.ReviewedBy)
+	}
+	if restored.ReviewedAt != "" {
+		t.Fatalf("reviewed_at not rolled back: got %q, want empty", restored.ReviewedAt)
+	}
+}
+
+func TestApproveProposalRejectsMismatchedID(t *testing.T) {
+	cfg := hardeningConfig()
+	repo := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(repo, "protected.txt"), []byte("original protected content\n"))
+
+	proposalDir := filepath.Join(repo, cfg.ProposalsDir)
+	if err := os.MkdirAll(proposalDir, 0o755); err != nil {
+		t.Fatalf("mkdir proposals: %v", err)
+	}
+
+	p := &Proposal{
+		ID:              "PROP-20260101-000000-dddd",
+		IntentID:        "INT-001",
+		TargetPath:      "protected.txt",
+		Rationale:       "change",
+		ProposedBy:      "tester",
+		CreatedAt:       "2026-01-01T00:00:00Z",
+		Status:          "open",
+		BaseSHA256:      sha256Hex([]byte("original protected content\n")),
+		ProposedContent: "modified\n",
+	}
+
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal proposal: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proposalDir, "PROP-20260101-000000-cccc.json"), data, 0o644); err != nil {
+		t.Fatalf("write proposal: %v", err)
+	}
+
+	_, err = ApproveProposal(repo, cfg, "PROP-20260101-000000-cccc", "alice", "approve")
+	if err == nil {
+		t.Fatal("ApproveProposal expected error for mismatched proposal ID")
+	}
+	if !strings.Contains(err.Error(), "mismatch") {
+		t.Fatalf("expected mismatch error, got: %v", err)
+	}
+}
+
+func TestListProposalsSkipsMalformedFilename(t *testing.T) {
+	cfg := hardeningConfig()
+	repo := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(repo, "protected.txt"), []byte("original protected content\n"))
+
+	p, err := CreateProposal(repo, cfg, "INT-001", "protected.txt", "change", "tester", "modified content\n")
+	if err != nil {
+		t.Fatalf("CreateProposal returned error: %v", err)
+	}
+
+	proposalDir := filepath.Join(repo, cfg.ProposalsDir)
+	if err := os.MkdirAll(proposalDir, 0o755); err != nil {
+		t.Fatalf("mkdir proposals: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(proposalDir, "notes.json"), []byte("not a proposal\n"), 0o644); err != nil {
+		t.Fatalf("write stray notes file: %v", err)
+	}
+
+	proposals, err := ListProposals(repo, cfg)
+	if err != nil {
+		t.Fatalf("ListProposals returned error: %v", err)
+	}
+	if len(proposals) != 1 {
+		t.Fatalf("expected 1 proposal, got %d", len(proposals))
+	}
+	if proposals[0].ID != p.ID {
+		t.Fatalf("expected proposal %q, got %q", p.ID, proposals[0].ID)
+	}
+}
+
+func TestBuildDiffPreviewPlacesHunkHeaderBeforeContext(t *testing.T) {
+	oldText := "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n"
+	newText := "line1\nline2\nline3\nCHANGED\nline5\nline6\nline7\nline8\n"
+
+	preview := buildDiffPreview(oldText, newText, "protected.txt")
+
+	lines := strings.Split(preview, "\n")
+	headerIdx := -1
+	firstContext := -1
+	for i, line := range lines {
+		if headerIdx < 0 && strings.HasPrefix(line, "@@ -") {
+			headerIdx = i
+		}
+		if firstContext < 0 && strings.HasPrefix(line, " ") {
+			firstContext = i
+		}
+	}
+	if headerIdx < 0 {
+		t.Fatalf("expected hunk header in preview, got:\n%s", preview)
+	}
+	if firstContext < 0 {
+		t.Fatalf("expected leading context lines in preview, got:\n%s", preview)
+	}
+	if firstContext < headerIdx {
+		t.Fatalf("expected hunk header before context lines, got:\n%s", preview)
+	}
+
+	trailing := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], " ") {
+			trailing++
+			continue
+		}
+		break
+	}
+	if trailing > 3 {
+		t.Fatalf("expected at most 3 trailing context lines, got %d:\n%s", trailing, preview)
+	}
+}
+
+func TestCreateProposalRejectsUnknownIntentForNewNonIntentFile(t *testing.T) {
+	cfg := hardeningConfig()
+	cfg.ProtectedPaths = append(cfg.ProtectedPaths, "policies/**")
+	repo := t.TempDir()
+
+	mustWriteFile(t, filepath.Join(repo, "intents", "invariants", "INV-001.md"), []byte("---\nkind: invariant\nid: INV-001\ntitle: Existing\n---\nBody\n"))
+
+	_, err := CreateProposal(repo, cfg, "INV-999", "policies/new.cel", "new policy", "tester", "package auth\n")
+	if err == nil {
+		t.Fatal("CreateProposal expected error for unknown intent")
+	}
+	if !strings.Contains(err.Error(), "does not match any known intent") {
+		t.Fatalf("expected unknown intent error, got: %v", err)
+	}
 }
 
 func TestApproveProposalRollsBackNewFileWhenSealFails(t *testing.T) {

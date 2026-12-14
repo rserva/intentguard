@@ -20,7 +20,7 @@ To help us triage quickly, please provide:
 - **Affected surface** — CLI subcommand (`check-lock`, `verify`, `lock`, `propose`, `approve`, `reject`, `hook pre-tool-use`, `install-hooks`), package (`internal/check/cel`, `internal/check/rego`, `internal/check/agent`, `internal/lock`, `internal/evidence`, `internal/hook`, `internal/escalate`), or configuration key.
 - **Version / commit SHA** and `go version` output.
 - **Operating system and shell.** IntentGuard has platform-specific path handling (`runtime.GOOS == "windows"` uses case-insensitive comparison and glob matching). Please state whether the issue is Windows-specific, POSIX-specific, or cross-platform.
-- **Minimal reproduction** — a small repository or a trimmed `intentguard.yaml` plus the relevant `intents/*.yaml` documents.
+- **Minimal reproduction** — a small repository or a trimmed `intentguard.yaml` plus the relevant `intents/**/*.md` documents.
 - **Impact assessment** — what an attacker gains: bypassing a protected-path check, forging a `pass` result, writing outside the intended target path, executing an unintended command, or leaking a secret.
 - **Whether the issue is exploitable by a *cooperating* agent or requires an *adversarial* agent** (see [§3](#3-threat-model)).
 
@@ -50,7 +50,7 @@ We will credit reporters in the advisory unless they prefer to remain anonymous.
 | `main` | ⚠️ Best effort |
 | Older tags | ❌ |
 
-IntentGuard requires **Go 1.24+**. Older toolchains are not supported and may not receive security backports.
+IntentGuard requires **Go 1.27+**. Older toolchains are not supported and may not receive security backports.
 
 ---
 
@@ -144,7 +144,7 @@ The following controls **do** hold against an adversarial agent, because they ar
   "updated_by": "alice",
   "reason": "initial baseline",
   "files": {
-    "intents/checkout-invariant.yaml": { "sha256": "…", "kind": "intent", "size": 812 },
+    "intents/checkout-invariant.md": { "sha256": "…", "kind": "intent", "size": 812 },
     "policies/checkout.rego":          { "sha256": "…", "kind": "policy", "size": 431 }
   }
 }
@@ -289,7 +289,7 @@ These are design boundaries, not bugs. Report anything that goes *beyond* them a
 1. **No OS-level isolation.** IntentGuard does not use seccomp, namespaces, sandboxes, or any kernel enforcement. It cannot stop a process from doing something.
 2. **The lockfile has no self-digest.** `intent.lock.json` excludes itself from `Files`. Its integrity depends entirely on Git and branch protection.
 3. **Glob matching is a hand-rolled matcher.** The globstar helper supports `intents/**`, `policies/**`, `*.json`, and `demo/**/artifacts/*.json`. It is not a full glob engine. Complex or nested patterns may not match what you expect — **anchor your `protected_paths` explicitly and test them.**
-4. **Windows path matching is case-insensitive.** On `runtime.GOOS == "windows"`, path comparisons and glob matching lowercase both sides. This is a correctness measure for Windows filesystems, but it means `Intents/Foo.yaml` and `intents/foo.yaml` are treated as the same path. Do not rely on case to distinguish protected from unprotected files.
+4. **Windows path matching is case-insensitive.** On `runtime.GOOS == "windows"`, path comparisons and glob matching lowercase both sides. This is a correctness measure for Windows filesystems, but it means `Intents/Foo.md` and `intents/foo.md` are treated as the same path. Do not rely on case to distinguish protected from unprotected files.
 5. **All paths are normalized to forward slashes.** `filepath.ToSlash`, `filepath.Clean`, and `strings.TrimPrefix(..., "./")` are applied consistently across `intent.lock.json`, `Proposal`, `EvidenceBundle`, and glob matching. Absolute paths, `..` traversal, and symlink escapes are **not** a solved problem — do not accept `--target` values from untrusted input without validating them against `protected_paths`.
 6. **`draft` and `deprecated` intents are not enforcement.** Only `status: active` intents drive `verify` results. An agent that flips an intent to `draft` in an unreviewed PR defeats the check — which is exactly why `intents/**` is protected.
 7. **`mock` backend is not a security control.** `backend: mock` and `--skip-agent` exist for local development and deterministic CI. A pipeline that only runs the mock backend has no agent review; do not describe it as such.

@@ -40,6 +40,9 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 		result.IntentKind = doc.Kind
 		result.Severity = doc.Severity
 	}
+	if result.Severity == "" {
+		result.Severity = "error"
+	}
 
 	if strings.TrimSpace(spec.Policy) == "" {
 		result.Status = check.StatusError
@@ -66,6 +69,29 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 	}
 
 	policyPath := filepath.Join(e.RepoRoot, policyRel)
+
+	// Guard against symlink escapes: the fully resolved policy path must still
+	// live inside the fully resolved repository root.
+	if e.RepoRoot != "" {
+		absRepo, absErr := filepath.Abs(e.RepoRoot)
+		if absErr != nil {
+			result.Status = check.StatusError
+			result.Summary = fmt.Sprintf("failed to resolve repository root %s: %v", e.RepoRoot, absErr)
+			return result, nil
+		}
+		resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+		if err != nil {
+			resolvedRepo = absRepo
+		}
+		if resolvedPolicy, err := filepath.EvalSymlinks(policyPath); err == nil {
+			if _, ok := config.NormalizeRelPath(resolvedRepo, resolvedPolicy); !ok {
+				result.Status = check.StatusError
+				result.Summary = fmt.Sprintf("policy path %q resolves outside the repository root via symlink", spec.Policy)
+				return result, nil
+			}
+		}
+	}
+
 	policySource, err := os.ReadFile(policyPath)
 	if err != nil {
 		result.Status = check.StatusError
@@ -124,8 +150,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, doc *intent.IntentDoc, spec in
 			result.Status = check.StatusFail
 			result.Summary = "allow query returned no result (access denied)"
 		} else {
-			result.Status = check.StatusPass
-			result.Summary = "policy produced no violations"
+			result.Status = check.StatusError
+			result.Summary = fmt.Sprintf("policy query %q produced undefined result — verify package and rule name", query)
 		}
 		return result, nil
 	}

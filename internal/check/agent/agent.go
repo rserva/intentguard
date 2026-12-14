@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/rserva/intentguard/internal/check"
 	"github.com/rserva/intentguard/internal/config"
@@ -24,6 +26,10 @@ import (
 // maxScopedFileBytes caps how much of any single scoped file is embedded in a
 // review packet so that large files cannot blow up request sizes.
 const maxScopedFileBytes = 64 * 1024
+
+// maxTotalScopedBytes caps the cumulative size of all scoped files embedded in
+// a single review packet.
+const maxTotalScopedBytes = 512 * 1024
 
 // ReviewIntent is the intent-facing portion of a ReviewPacket.
 type ReviewIntent struct {
@@ -179,16 +185,37 @@ func (e *Evaluator) collectScopedFiles(doc *intent.IntentDoc) map[string]string 
 		root = "."
 	}
 
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = root
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		resolvedRoot = absRoot
+	}
+
+	total := 0
+
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
 			name := d.Name()
-			if name == ".git" || name == "node_modules" || name == ".intentguard" {
+			if name == ".git" || name == "node_modules" || name == ".intentguard" || name == "vendor" || name == "bin" {
 				return fs.SkipDir
 			}
 			return nil
+		}
+
+		if d.Type()&fs.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return nil
+			}
+			if _, ok := config.NormalizeRelPath(resolvedRoot, resolved); !ok {
+				return nil
+			}
 		}
 
 		rel, err := filepath.Rel(root, path)
@@ -204,9 +231,29 @@ func (e *Evaluator) collectScopedFiles(doc *intent.IntentDoc) map[string]string 
 				if err != nil {
 					return nil
 				}
+				truncated := false
 				if len(data) > maxScopedFileBytes {
 					data = data[:maxScopedFileBytes]
+					truncated = true
 				}
+				for !utf8.Valid(data) && len(data) > 0 {
+					data = data[:len(data)-1]
+				}
+				if total+len(data) > maxTotalScopedBytes {
+					remaining := maxTotalScopedBytes - total
+					if remaining <= 0 {
+						return nil
+					}
+					data = data[:remaining]
+					truncated = true
+				}
+				for !utf8.Valid(data) && len(data) > 0 {
+					data = data[:len(data)-1]
+				}
+				if truncated {
+					data = append(data, "\n... [truncated]"...)
+				}
+				total += len(data)
 				files[rel] = string(data)
 				break
 			}
@@ -243,6 +290,10 @@ func (e *Evaluator) review(ctx context.Context, packet ReviewPacket, spec intent
 }
 
 func (e *Evaluator) reviewOpenAI(ctx context.Context, packet ReviewPacket) (ReviewVerdict, error) {
+	if strings.TrimSpace(e.Cfg.Endpoint) == "" {
+		return ReviewVerdict{}, fmt.Errorf("openai-compat reviewer backend requires an endpoint")
+	}
+
 	packetJSON, err := json.Marshal(packet)
 	if err != nil {
 		return ReviewVerdict{}, fmt.Errorf("marshaling review packet: %w", err)
@@ -311,6 +362,10 @@ func (e *Evaluator) reviewOpenAI(ctx context.Context, packet ReviewPacket) (Revi
 }
 
 func (e *Evaluator) reviewCommand(ctx context.Context, packet ReviewPacket) (ReviewVerdict, error) {
+	if strings.TrimSpace(e.Cfg.Command) == "" {
+		return ReviewVerdict{}, fmt.Errorf("command reviewer backend requires a command")
+	}
+
 	packetJSON, err := json.Marshal(packet)
 	if err != nil {
 		return ReviewVerdict{}, fmt.Errorf("marshaling review packet: %w", err)
@@ -350,6 +405,16 @@ func (e *Evaluator) reviewMock(packet ReviewPacket, spec intent.CheckSpec) (Revi
 			Summary:              fmt.Sprintf("mock reviewer returning %q per MockExpect", expect),
 			RequiresIntentChange: expect == "escalate",
 		}, nil
+	}
+	if expect == "pass" {
+		return ReviewVerdict{
+			Verdict:    "pass",
+			Confidence: 1.0,
+			Summary:    "mock reviewer returning \"pass\" per MockExpect",
+		}, nil
+	}
+	if expect != "" && expect != "fail" && expect != "escalate" {
+		return ReviewVerdict{}, fmt.Errorf("invalid mock_expect %q", expect)
 	}
 
 	rubric := strings.ToLower(packet.Check.Rubric + " " + packet.Check.Description)
@@ -460,15 +525,85 @@ func hasAuthCheckNear(lines []string, idx, window int) bool {
 }
 
 func parseVerdict(data []byte) (ReviewVerdict, error) {
-	s := stripFences(string(data))
-	if extracted := extractJSONObject(s); extracted != "" {
-		s = extracted
+	s := strings.TrimSpace(string(data))
+
+	// 1. Try decoding the trimmed string directly as a ReviewVerdict.
+	if v, ok := decodeVerdict(s); ok {
+		return v, nil
+	}
+
+	// 2. Try each fenced code block (```json ... ``` or ``` ... ```).
+	for _, block := range fencedBlocks(s) {
+		if v, ok := decodeVerdict(block); ok {
+			return v, nil
+		}
+	}
+
+	// 3. Scan every '{' for the first balanced JSON object carrying a verdict.
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' {
+			continue
+		}
+		var v ReviewVerdict
+		if err := json.NewDecoder(strings.NewReader(s[i:])).Decode(&v); err == nil && v.Verdict != "" {
+			return v, nil
+		}
+	}
+	// Fallback: first valid ReviewVerdict JSON object even without a verdict.
+	for i := 0; i < len(s); i++ {
+		if s[i] != '{' {
+			continue
+		}
+		var v ReviewVerdict
+		if err := json.NewDecoder(strings.NewReader(s[i:])).Decode(&v); err == nil {
+			return v, nil
+		}
+	}
+
+	return ReviewVerdict{}, fmt.Errorf("parsing reviewer verdict: no valid verdict JSON found")
+}
+
+// decodeVerdict unmarshals s into a ReviewVerdict, succeeding only when the
+// result carries a non-empty Verdict.
+func decodeVerdict(s string) (ReviewVerdict, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ReviewVerdict{}, false
 	}
 	var v ReviewVerdict
 	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		return ReviewVerdict{}, fmt.Errorf("parsing reviewer verdict: %w", err)
+		return ReviewVerdict{}, false
 	}
-	return v, nil
+	if v.Verdict == "" {
+		return ReviewVerdict{}, false
+	}
+	return v, true
+}
+
+// fencedBlocks extracts the contents of every ```-fenced code block in s,
+// tolerating an optional language tag such as "json" on the opening fence.
+func fencedBlocks(s string) []string {
+	var blocks []string
+	rest := s
+	for {
+		start := strings.Index(rest, "```")
+		if start < 0 {
+			break
+		}
+		rest = rest[start+3:]
+		if nl := strings.IndexByte(rest, '\n'); nl >= 0 {
+			rest = rest[nl+1:]
+		} else {
+			break
+		}
+		end := strings.Index(rest, "```")
+		if end < 0 {
+			break
+		}
+		blocks = append(blocks, rest[:end])
+		rest = rest[end+3:]
+	}
+	return blocks
 }
 
 func extractJSONObject(s string) string {
@@ -505,9 +640,14 @@ func sortedKeys(m map[string]string) []string {
 }
 
 func readAll(resp *http.Response) ([]byte, error) {
+	const maxRespBytes = 4 * 1024 * 1024
 	var buf bytes.Buffer
-	if _, err := buf.ReadFrom(resp.Body); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(resp.Body, maxRespBytes+1)); err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	data := buf.Bytes()
+	if len(data) > maxRespBytes {
+		return nil, fmt.Errorf("reviewer response exceeds %d bytes", maxRespBytes)
+	}
+	return data, nil
 }

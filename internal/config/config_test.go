@@ -1056,3 +1056,65 @@ hook:
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests
+// ---------------------------------------------------------------------------
+
+func TestNormalizeRelPathRelativeRootAbsoluteTarget(t *testing.T) {
+	root := mustMkdir(t, t.TempDir())
+
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+
+	parent := filepath.Dir(root)
+	if err := os.Chdir(parent); err != nil {
+		t.Fatalf("Chdir(%q): %v", parent, err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Fatalf("restoring working directory: %v", err)
+		}
+	})
+
+	relRoot := filepath.Base(root)
+	target := filepath.Join(root, "intents", "INV-001.md")
+
+	rel, ok := NormalizeRelPath(relRoot, target)
+	if !ok {
+		t.Fatalf("NormalizeRelPath(%q, %q) ok = false, want true", relRoot, target)
+	}
+	if rel != "intents/INV-001.md" {
+		t.Errorf("NormalizeRelPath(%q, %q) = %q, want %q", relRoot, target, rel, "intents/INV-001.md")
+	}
+}
+
+func TestMatchGlobBackslashesInPattern(t *testing.T) {
+	if !MatchGlobWithGOOS("intents\\**", "intents/INV-001.md", "linux") {
+		t.Errorf("MatchGlobWithGOOS(%q, %q, %q) = false, want true", `intents\**`, "intents/INV-001.md", "linux")
+	}
+	if !MatchGlobWithGOOS("intents\\invariants\\*.md", "intents/invariants/a.md", "windows") {
+		t.Errorf("MatchGlobWithGOOS(%q, %q, %q) = false, want true", `intents\invariants\*.md`, "intents/invariants/a.md", "windows")
+	}
+}
+
+func TestLoadRejectsInvalidBackendAndEscapingLockfile(t *testing.T) {
+	root := mustMkdir(t, t.TempDir())
+
+	mustWriteFile(t, root, "intentguard.yaml", `version: 1
+agent_reviewer:
+  backend: bogus
+`)
+	if _, err := Load(root); err == nil {
+		t.Errorf("Load with invalid agent_reviewer.backend: want error, got nil")
+	}
+
+	mustWriteFile(t, root, "intentguard.yaml", `version: 1
+lockfile: "../outside.json"
+`)
+	if _, err := Load(root); err == nil {
+		t.Errorf("Load with escaping lockfile: want error, got nil")
+	}
+}

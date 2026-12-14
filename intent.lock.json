@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "updated_at": "2026-12-14T06:19:05Z",
+  "updated_at": "2026-12-14T06:56:00Z",
   "updated_by": "@rserva",
-  "reason": "Harden security, engines, hooks, and CI from multi-model review",
+  "reason": "Address Opus code review findings",
   "files": {
     ".agents/hooks.json": {
       "sha256": "8c41ad695b935ef014c522d9d62ca986ff91821c0a2b40b7259dfb903f4d82fb",
@@ -20,9 +20,9 @@
       "size": 653
     },
     "intents/invariants/INV-001-double-entry-balance.md": {
-      "sha256": "3325a44fd5a7e57026a38a8d16dd5ef0df6c35bea4fbc212b8158c0b67cf9908",
+      "sha256": "c7156a373ab9aea326e553d523b2dc8c14010c53012203d8c7185ff4a200932a",
       "kind": "intent",
-      "size": 4281
+      "size": 4385
     },
     "intents/invariants/INV-002-idempotent-transfers.md": {
       "sha256": "90ed48192ec5fe0b160e542a16d572eb995efaa95d440df074c07bb338c2e69a",
@@ -50,9 +50,9 @@
       "size": 4977
     },
     "policies/jrn-001-peer-transfer.rego": {
-      "sha256": "44b3a75ae673860114685adc20beec91c6db4b05a797ea57d728a1e6f200f8ac",
+      "sha256": "9580bef9d2beaed5067f79c9140e0a432cd2a4c1cf02b3028fa27e5911fc78e6",
       "kind": "policy",
-      "size": 3303
+      "size": 3494
     }
   }
 }

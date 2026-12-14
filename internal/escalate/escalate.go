@@ -111,6 +111,15 @@ func rejectSymlinkPath(repoRoot, absPath string) error {
 	return nil
 }
 
+// isUnderDir reports whether relPath is dir or located inside dir.
+func isUnderDir(repoRoot string, relPath, dir string) bool {
+	dirNorm, ok := config.NormalizeRelPath(repoRoot, dir)
+	if !ok {
+		return false
+	}
+	return relPath == dirNorm || strings.HasPrefix(relPath, dirNorm+"/")
+}
+
 // validateIntentReference ensures that a proposal modifying an existing file
 // references an intent that actually exists in the configured intents
 // directory. New files under the intents directory may introduce new IDs.
@@ -168,7 +177,7 @@ func CreateProposal(repoRoot string, cfg *config.Config, intentID, targetPath, r
 		return nil, fmt.Errorf("reading target file %s: %w", absPath, err)
 	}
 
-	if baseSHA256 != "" {
+	if baseSHA256 != "" || !isUnderDir(repoRoot, relPath, cfg.IntentsDir) {
 		if err := validateIntentReference(repoRoot, cfg, intentID, relPath); err != nil {
 			return nil, err
 		}
@@ -200,12 +209,14 @@ func CreateProposal(repoRoot string, cfg *config.Config, intentID, targetPath, r
 		return nil, fmt.Errorf("saving proposal: %w", err)
 	}
 
-	if err := appendAuditEvent(repoRoot, cfg, "proposal_created", map[string]any{
+	if err := lock.AppendAuditEvent(repoRoot, cfg.AuditLog, map[string]any{
+		"timestamp":   time.Now().UTC().Format(time.RFC3339),
+		"action":      "proposal_created",
+		"actor":       proposedBy,
 		"id":          p.ID,
-		"intent_id":   p.IntentID,
+		"intent_id":   intentID,
 		"target_path": p.TargetPath,
 		"rationale":   p.Rationale,
-		"proposed_by": p.ProposedBy,
 	}); err != nil {
 		return nil, fmt.Errorf("appending audit event: %w", err)
 	}
@@ -231,7 +242,7 @@ func ListProposals(repoRoot string, cfg *config.Config) ([]*Proposal, error) {
 		}
 		id := strings.TrimSuffix(entry.Name(), ".json")
 		if err := validateProposalID(id); err != nil {
-			return nil, fmt.Errorf("skipping malformed proposal file %s: %w", entry.Name(), err)
+			continue
 		}
 		p, err := GetProposal(repoRoot, cfg, id)
 		if err != nil {
@@ -275,6 +286,10 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 	p, err := GetProposal(repoRoot, cfg, id)
 	if err != nil {
 		return nil, err
+	}
+
+	if p.ID != id {
+		return nil, fmt.Errorf("proposal ID mismatch: file %s contains ID %q", id, p.ID)
 	}
 
 	if p.Status != "open" {
@@ -337,6 +352,7 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
+	origProposal := *p
 	p.Status = "approved"
 	p.ReviewedBy = approver
 	p.ReviewedAt = now
@@ -348,14 +364,22 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 
 	reason := fmt.Sprintf("Approved %s (%s): %s", p.ID, p.TargetPath, note)
 	if _, err := lock.Seal(repoRoot, cfg, approver, reason); err != nil {
-		return nil, rollback("sealing lockfile", err)
+		if rbErr := rollbackWrite(absPath, origData, existed); rbErr != nil {
+			return nil, fmt.Errorf("sealing lockfile: %v (rollback failed: %v)", err, rbErr)
+		}
+		if saveErr := saveProposal(repoRoot, cfg, &origProposal); saveErr != nil {
+			return nil, fmt.Errorf("sealing lockfile: %v (proposal restore failed: %v)", err, saveErr)
+		}
+		return nil, fmt.Errorf("sealing lockfile: %v (changes to %s rolled back)", err, relPath)
 	}
 
-	if err := appendAuditEvent(repoRoot, cfg, "proposal_approved", map[string]any{
+	if err := lock.AppendAuditEvent(repoRoot, cfg.AuditLog, map[string]any{
+		"timestamp":   time.Now().UTC().Format(time.RFC3339),
+		"action":      "proposal_approved",
+		"actor":       approver,
 		"id":          p.ID,
 		"intent_id":   p.IntentID,
 		"target_path": p.TargetPath,
-		"approver":    approver,
 		"note":        note,
 	}); err != nil {
 		return nil, fmt.Errorf("appending audit event: %w", err)
@@ -407,11 +431,13 @@ func RejectProposal(repoRoot string, cfg *config.Config, id, reviewer, reason st
 		return nil, fmt.Errorf("saving updated proposal: %w", err)
 	}
 
-	if err := appendAuditEvent(repoRoot, cfg, "proposal_rejected", map[string]any{
+	if err := lock.AppendAuditEvent(repoRoot, cfg.AuditLog, map[string]any{
+		"timestamp":   time.Now().UTC().Format(time.RFC3339),
+		"action":      "proposal_rejected",
+		"actor":       reviewer,
 		"id":          p.ID,
 		"intent_id":   p.IntentID,
 		"target_path": p.TargetPath,
-		"reviewer":    reviewer,
 		"reason":      reason,
 	}); err != nil {
 		return nil, fmt.Errorf("appending audit event: %w", err)
@@ -461,6 +487,28 @@ func saveProposal(repoRoot string, cfg *config.Config, p *Proposal) error {
 	return nil
 }
 
+// markdownFenceFor returns a code fence at least three backticks long and
+// strictly longer than the longest contiguous run of backticks in s.
+func markdownFenceFor(s string) string {
+	maxRun := 0
+	run := 0
+	for _, r := range s {
+		if r == '`' {
+			run++
+			if run > maxRun {
+				maxRun = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	length := maxRun + 1
+	if length < 3 {
+		length = 3
+	}
+	return strings.Repeat("`", length)
+}
+
 func renderProposalMarkdown(p *Proposal) string {
 	var buf strings.Builder
 
@@ -487,48 +535,20 @@ func renderProposalMarkdown(p *Proposal) string {
 	buf.WriteString("\n")
 
 	if p.DiffPreview != "" {
+		diffFence := markdownFenceFor(p.DiffPreview)
 		buf.WriteString("## Diff Preview\n\n")
-		buf.WriteString("```diff\n")
+		buf.WriteString(diffFence + "diff\n")
 		buf.WriteString(p.DiffPreview)
-		buf.WriteString("\n```\n\n")
+		buf.WriteString("\n" + diffFence + "\n\n")
 	}
 
+	fence := markdownFenceFor(p.ProposedContent)
 	buf.WriteString("## Proposed Content\n\n")
-	buf.WriteString("```\n")
+	buf.WriteString(fence + "\n")
 	buf.WriteString(p.ProposedContent)
-	buf.WriteString("\n```\n")
+	buf.WriteString("\n" + fence + "\n")
 
 	return buf.String()
-}
-
-func appendAuditEvent(repoRoot string, cfg *config.Config, event string, data map[string]any) error {
-	logPath := filepath.Join(repoRoot, cfg.AuditLog)
-	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
-		return fmt.Errorf("creating audit log directory: %w", err)
-	}
-
-	entry := map[string]any{
-		"event":     event,
-		"timestamp": time.Now().UTC().Format(time.RFC3339),
-		"data":      data,
-	}
-
-	jsonData, err := json.Marshal(entry)
-	if err != nil {
-		return fmt.Errorf("marshaling audit event: %w", err)
-	}
-
-	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return fmt.Errorf("opening audit log: %w", err)
-	}
-	defer f.Close()
-
-	if _, err := f.Write(append(jsonData, '\n')); err != nil {
-		return fmt.Errorf("writing audit event: %w", err)
-	}
-
-	return nil
 }
 
 func buildDiffPreview(oldContent, newContent, targetPath string) string {
@@ -558,17 +578,23 @@ func buildDiffPreview(oldContent, newContent, targetPath string) string {
 	if ctxStart < 0 {
 		ctxStart = 0
 	}
-	for i := ctxStart; i < prefixLen; i++ {
-		buf.WriteString(" " + oldLines[i] + "\n")
+
+	trailingCtx := suffixLen
+	if trailingCtx > 3 {
+		trailingCtx = 3
 	}
 
 	oldHunkStart := ctxStart + 1
-	oldHunkCount := (prefixLen - ctxStart) + (len(oldLines) - suffixLen - prefixLen)
+	oldHunkCount := (prefixLen - ctxStart) + (len(oldLines) - suffixLen - prefixLen) + trailingCtx
 	newHunkStart := ctxStart + 1
-	newHunkCount := (prefixLen - ctxStart) + (len(newLines) - suffixLen - prefixLen)
+	newHunkCount := (prefixLen - ctxStart) + (len(newLines) - suffixLen - prefixLen) + trailingCtx
 
 	if oldHunkCount > 0 || newHunkCount > 0 {
 		buf.WriteString(fmt.Sprintf("@@ -%d,%d +%d,%d @@\n", oldHunkStart, oldHunkCount, newHunkStart, newHunkCount))
+	}
+
+	for i := ctxStart; i < prefixLen; i++ {
+		buf.WriteString(" " + oldLines[i] + "\n")
 	}
 
 	for i := prefixLen; i < len(oldLines)-suffixLen; i++ {
@@ -579,7 +605,7 @@ func buildDiffPreview(oldContent, newContent, targetPath string) string {
 		buf.WriteString("+" + newLines[i] + "\n")
 	}
 
-	for i := len(oldLines) - suffixLen; i < len(oldLines); i++ {
+	for i := len(oldLines) - suffixLen; i < len(oldLines)-suffixLen+trailingCtx; i++ {
 		buf.WriteString(" " + oldLines[i] + "\n")
 	}
 

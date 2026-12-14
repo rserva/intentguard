@@ -152,6 +152,15 @@ func LoadAll(repoRoot, intentsDir string) ([]*IntentDoc, error) {
 // fields, policy file existence, check ID uniqueness), and that journey
 // intents only reference invariants present in the loaded set.
 func ValidateAll(repoRoot string, docs []*IntentDoc) error {
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return fmt.Errorf("resolving repository root: %w", err)
+	}
+	resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		resolvedRepo = absRepo
+	}
+
 	byID := make(map[string]*IntentDoc, len(docs))
 	for _, doc := range docs {
 		if doc == nil {
@@ -224,6 +233,12 @@ func ValidateAll(repoRoot string, docs []*IntentDoc) error {
 				if _, err := os.Stat(policyPath); err != nil {
 					return fmt.Errorf("intent %s check %s: policy file not found: %s", doc.ID, c.ID, c.Policy)
 				}
+				resolvedPolicy, err := filepath.EvalSymlinks(policyPath)
+				if err == nil {
+					if _, ok := config.NormalizeRelPath(resolvedRepo, resolvedPolicy); !ok {
+						return fmt.Errorf("intent %s check %s: policy path resolves outside repository via symlink: %s", doc.ID, c.ID, c.Policy)
+					}
+				}
 			}
 		}
 	}
@@ -233,8 +248,12 @@ func ValidateAll(repoRoot string, docs []*IntentDoc) error {
 			continue
 		}
 		for _, inv := range doc.Invariants {
-			if _, ok := byID[inv]; !ok {
+			ref, ok := byID[inv]
+			if !ok {
 				return fmt.Errorf("journey %s: references unknown invariant %q", doc.ID, inv)
+			}
+			if ref.Kind != "invariant" {
+				return fmt.Errorf("journey %s: invariant reference %q has kind %q (must be invariant)", doc.ID, inv, ref.Kind)
 			}
 		}
 	}
