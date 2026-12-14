@@ -79,7 +79,7 @@ internal/lock/            SHA-256 tamper lock
 internal/escalate/        proposals, approvals, audit log
 internal/hook/            Antigravity PreToolUse hook
 internal/report/          text / json / markdown output
-demo/ledger-service/      runnable demo system
+demo/ledger-service/      self-contained demo system (ledger, intents, policies, config, lockfile)
 ```
 
 **Module:** `github.com/rserva/intentguard` · **Go:** 1.27+
@@ -99,17 +99,19 @@ go build -o bin/intentguard ./cmd/intentguard
 
 ```bash
 # 1. See what intents are loaded and which engines back them
-intentguard list
+intentguard --repo demo/ledger-service list
 
 # 2. Run probes, capture evidence, evaluate every check
-intentguard verify --probes
+intentguard --repo demo/ledger-service verify --probes
 
 # 3. Prove the intent + policy files themselves are untouched
-intentguard check-lock
+intentguard --repo demo/ledger-service check-lock
 
 # 4. Re-baseline the lock after a reviewed change
-intentguard lock --approver "@rserva" --reason "INV-002 policy update approved"
+intentguard --repo demo/ledger-service lock --approver "@rserva" --reason "INV-002 policy update approved"
 ```
+
+`demo/ledger-service/` is a self-contained example project, so you can equally `cd demo/ledger-service` and run `intentguard` directly inside it — its own `intentguard.yaml` is discovered from the working directory and `--repo` is unnecessary.
 
 `verify --probes` executes the configured evidence probes, snapshots runtime state, collects test artifacts, reads repo configs, and captures the working diff — then feeds all of it to the engines.
 
@@ -337,22 +339,25 @@ Writes `.git/hooks/pre-commit`, which runs `check-lock` and `verify` before any 
 
 ## Demo System
 
-`demo/ledger-service/` is a small, runnable ledger that exercises every engine end to end.
+`demo/ledger-service/` is a small, runnable ledger that exercises every engine end to end. It is a self-contained IntentGuard example project: it carries its own `intentguard.yaml`, `intent.lock.json`, `intents/`, and `policies/`, so it can be verified independently of the repository root.
 
 | Intent | Engine | What it proves |
 | --- | --- | --- |
-| **INV-001** | `cel` | Every transaction has at least two non-zero entries that sum to zero, and no non-system account holds a negative balance (`policies/inv-001-balance.cel`) |
-| **INV-002** | `rego` | OpenAPI `/transfers` and `/refunds` declare a required `Idempotency-Key` header, and runtime traces prove replayed keys return the original `tx_id` without duplicate writes (`policies/inv-002-idempotency.rego`) |
+| **INV-001** | `cel` | Every transaction has at least two non-zero entries that sum to zero, and no non-system account holds a negative balance (`demo/ledger-service/policies/inv-001-balance.cel`) |
+| **INV-002** | `rego` | OpenAPI `/transfers` and `/refunds` declare a required `Idempotency-Key` header, and runtime traces prove replayed keys return the original `tx_id` without duplicate writes (`demo/ledger-service/policies/inv-002-idempotency.rego`) |
 | **INV-003** | `agent` | The Independent Agent Reviewer verifies error propagation and non-bypassable mutation guards in `demo/ledger-service/ledger.go` |
-| **JRN-001** | `rego` + `cel` | End-to-end peer transfer, idempotent retry, and refund journey passes all 6 steps and reconciles final balances (`policies/jrn-001-peer-transfer.rego` + inline CEL) |
+| **JRN-001** | `rego` + `cel` | End-to-end peer transfer, idempotent retry, and refund journey passes all 6 steps and reconciles final balances (`demo/ledger-service/policies/jrn-001-peer-transfer.rego` + inline CEL) |
 
 Run it:
 
 ```bash
-intentguard verify --probes --format markdown
+intentguard --repo demo/ledger-service verify --probes --format markdown
+
+# or, from inside the example project
+cd demo/ledger-service && intentguard check-lock
 ```
 
-Probe and journey artifacts land in `demo/ledger-service/artifacts/` and are picked up by the `runtime_globs` / `test_globs` patterns.
+Probe and journey artifacts land in `demo/ledger-service/artifacts/` and are picked up by the `runtime_globs` / `test_globs` patterns declared in `demo/ledger-service/intentguard.yaml`.
 
 ---
 

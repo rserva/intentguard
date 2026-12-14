@@ -6,9 +6,9 @@ status: active
 severity: error
 owners: ["platform-finance", "api-guild"]
 scope:
-  - "demo/ledger-service/openapi.yaml"
-  - "demo/ledger-service/*.go"
-  - "demo/ledger-service/artifacts/journey_traces.json"
+  - "openapi.yaml"
+  - "*.go"
+  - "artifacts/journey_traces.json"
 checks:
   - id: rego-idempotency
     engine: rego
@@ -26,7 +26,7 @@ the running service must *demonstrate* it.
 
 ## The contract half
 
-Every mutating operation in `demo/ledger-service/openapi.yaml` — today
+Every mutating operation in `openapi.yaml` — today
 `post /transfers` and `post /refunds` — declares a **required** `Idempotency-Key`
 header parameter. "Required" is not a suggestion: a request without the key is
 rejected at the edge with `400`, before any balance is read or written. The key
@@ -46,7 +46,7 @@ request carrying the same key short-circuits the write path and returns the
 stored result with `duplicate_of` set to the original `tx_id`. The caller sees a
 byte-identical response and a `200`, and the ledger gains exactly one row.
 
-The journey trace in `demo/ledger-service/artifacts/journey_traces.json` is the
+The journey trace in `artifacts/journey_traces.json` is the
 evidence that this actually happens. It must contain:
 
 - a `transfers` array in which **every** entry carries a non-empty

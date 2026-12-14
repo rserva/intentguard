@@ -12,7 +12,7 @@ import rego.v1
 #    was executed twice without a replay marker.
 # ---------------------------------------------------------------------------
 
-openapi_path := "demo/ledger-service/openapi.yaml"
+openapi_path := "openapi.yaml"
 
 idempotency_ops := {"/transfers", "/refunds"}
 

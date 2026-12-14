@@ -9,8 +9,6 @@ protected_paths:
   - "policies/**"
   - "intentguard.yaml"
   - "intent.lock.json"
-  - ".agents/hooks.json"
-  - ".agents/rules/intentguard.md"
 
 hook:
   mode: deny
@@ -18,13 +16,13 @@ hook:
 evidence:
   probes:
     - name: ledger-journey-evidence
-      command: "go test ./demo/ledger-service -run TestEmitDemoEvidence"
+      command: "go test . -run TestEmitDemoEvidence"
       dir: "."
   runtime_globs:
-    - "demo/ledger-service/artifacts/*.json"
+    - "artifacts/*.json"
   test_globs: []
   repo_config_globs:
-    - "demo/ledger-service/openapi.yaml"
+    - "openapi.yaml"
 
 agent_reviewer:
   backend: mock
