@@ -11,26 +11,28 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/rserva/intentguard/internal/config"
 )
 
 // JourneyStep is a single step of a journey intent.
 type JourneyStep struct {
-	ID      string `yaml:"id"`
-	Actor   string `yaml:"actor"`
-	Action  string `yaml:"action"`
-	Expects string `yaml:"expects"`
+	ID      string `yaml:"id" json:"id"`
+	Actor   string `yaml:"actor" json:"actor"`
+	Action  string `yaml:"action" json:"action"`
+	Expects string `yaml:"expects" json:"expects"`
 }
 
 // CheckSpec is a single verification check attached to an intent.
 type CheckSpec struct {
-	ID          string `yaml:"id"`
-	Engine      string `yaml:"engine"`
-	Policy      string `yaml:"policy"`
-	Expr        string `yaml:"expr"`
-	Query       string `yaml:"query"`
-	Description string `yaml:"description"`
-	Rubric      string `yaml:"rubric"`
-	MockExpect  string `yaml:"mock_expect"`
+	ID          string `yaml:"id" json:"id"`
+	Engine      string `yaml:"engine" json:"engine"`
+	Policy      string `yaml:"policy" json:"policy"`
+	Expr        string `yaml:"expr" json:"expr"`
+	Query       string `yaml:"query" json:"query"`
+	Description string `yaml:"description" json:"description"`
+	Rubric      string `yaml:"rubric" json:"rubric"`
+	MockExpect  string `yaml:"mock_expect" json:"mock_expect"`
 }
 
 // IntentDoc is a parsed intent document: YAML frontmatter plus markdown body.
@@ -211,7 +213,14 @@ func ValidateAll(repoRoot string, docs []*IntentDoc) error {
 			}
 
 			if c.Policy != "" {
-				policyPath := filepath.Join(repoRoot, filepath.FromSlash(c.Policy))
+				if filepath.IsAbs(c.Policy) {
+					return fmt.Errorf("intent %s check %s: policy path must be relative: %s", doc.ID, c.ID, c.Policy)
+				}
+				relPolicy, ok := config.NormalizeRelPath(repoRoot, c.Policy)
+				if !ok {
+					return fmt.Errorf("intent %s check %s: policy path escapes repository: %s", doc.ID, c.ID, c.Policy)
+				}
+				policyPath := filepath.Join(repoRoot, filepath.FromSlash(relPolicy))
 				if _, err := os.Stat(policyPath); err != nil {
 					return fmt.Errorf("intent %s check %s: policy file not found: %s", doc.ID, c.ID, c.Policy)
 				}

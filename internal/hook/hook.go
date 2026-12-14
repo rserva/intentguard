@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	"github.com/rserva/intentguard/internal/config"
-	"gopkg.in/yaml.v3"
+	"github.com/rserva/intentguard/internal/intent"
 )
 
 // PreToolUseInput is the Antigravity PreToolUse hook payload read from stdin.
@@ -36,20 +36,15 @@ type PreToolUseOutput struct {
 }
 
 // humanOnlyCommandRe matches invocations of the human-only escalation and
-// sealing subcommands (intentguard approve|reject|lock), including a
-// .exe suffix and path prefixes such as ./bin/intentguard.exe.
-var humanOnlyCommandRe = regexp.MustCompile(`(?i)\bintentguard(?:\.exe)?\s+(approve|reject|lock)\b`)
+// sealing subcommands (intentguard approve|reject|lock). It tolerates flags
+// between the binary name and the subcommand (e.g. `intentguard --json
+// approve`), path prefixes such as ./bin/intentguard.exe, and `go run`
+// invocations of the IntentGuard source tree.
+var humanOnlyCommandRe = regexp.MustCompile(`(?i)(\bintentguard(?:\.exe)?\b[^\n;|&]*\b(approve|reject|lock)\b|\bgo\s+run\b[^\n;|&]*intentguard[^\n;|&]*\b(approve|reject|lock)\b)`)
 
 // mutatingRe matches shell constructs that mutate files or state. It is
 // matched case-insensitively on Windows by lowercasing the command first.
 var mutatingRe = regexp.MustCompile(`(>>|>|\bset-content\b|\badd-content\b|\bout-file\b|\bremove-item\b|\bmove-item\b|\bcopy-item\b|\brename-item\b|\bnew-item\b|\brm\s|\bmv\s|\bcp\s|\btee\s|sed -i|git checkout --|git restore|\bdel\s|\berase\s)`)
-
-// intentScopeDoc is a minimal view of an intent document used to map a
-// protected target path back to the intent that owns it.
-type intentScopeDoc struct {
-	ID    string   `yaml:"id"`
-	Scope []string `yaml:"scope"`
-}
 
 // EvaluatePreToolUse inspects a PreToolUse tool call and decides whether it
 // should be allowed, denied, or escalated to a human. Protected IntentGuard
@@ -207,8 +202,21 @@ func resolveRepoRoot(input *PreToolUseInput) (string, error) {
 }
 
 // checkTargetPath returns a blocked decision when targetPath is protected.
+// Both the literal path and its symlink-resolved equivalent are checked so a
+// symlink pointing at a protected file cannot be used to bypass the guard.
 func checkTargetPath(repoRoot string, cfg *config.Config, targetPath string) (PreToolUseOutput, bool) {
 	protected, pattern := cfg.IsProtectedPath(repoRoot, targetPath)
+
+	resolved := ""
+	if !protected {
+		if r, ok := resolveSymlinkPath(repoRoot, targetPath); ok && r != "" {
+			if p, pat := cfg.IsProtectedPath(repoRoot, r); p {
+				protected = true
+				pattern = pat
+				resolved = r
+			}
+		}
+	}
 	if !protected {
 		return PreToolUseOutput{}, false
 	}
@@ -227,7 +235,58 @@ func checkTargetPath(repoRoot string, cfg *config.Config, targetPath string) (Pr
 			"and stop for human approval.",
 		rel, pattern, intentID, rel,
 	)
+	if resolved != "" {
+		reason += fmt.Sprintf(" (path resolves through a symlink to %q)", resolved)
+	}
 	return PreToolUseOutput{Decision: cfg.Hook.Mode, Reason: reason}, true
+}
+
+// resolveSymlinkPath resolves symlinks for targetPath relative to repoRoot.
+// When the path itself cannot be resolved (for example because it does not
+// exist yet), the nearest existing ancestor directory is resolved and the
+// remaining relative suffix is re-appended, so a symlinked directory leading
+// to a protected file is still detected.
+func resolveSymlinkPath(repoRoot string, targetPath string) (string, bool) {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return "", false
+	}
+
+	candidate := trimmed
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(repoRoot, candidate)
+	}
+	candidate = filepath.Clean(candidate)
+
+	if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+		return resolved, true
+	}
+
+	abs := candidate
+	var missing []string
+	for {
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return "", false
+		}
+		if _, err := os.Lstat(parent); err == nil {
+			break
+		}
+		missing = append(missing, filepath.Base(abs))
+		abs = parent
+	}
+
+	resolvedParent, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		resolvedParent = filepath.Join(resolvedParent, missing[i])
+	}
+	if resolvedParent == candidate {
+		return "", false
+	}
+	return resolvedParent, true
 }
 
 // checkCommand returns a blocked decision when a shell command invokes a
@@ -330,33 +389,27 @@ func findReferencedProtected(command string, refs []string) (string, bool) {
 	return "", false
 }
 
-// findIntentID scans the configured intents directory for an active intent
-// whose scope matches relPath, returning its ID or a placeholder.
+// findIntentID scans the configured intents directory for an intent that owns
+// relPath, returning its ID or a placeholder. An intent owns a path when the
+// intent document itself lives at that path, when one of its checks targets
+// that path as a policy file, or when one of its scope globs matches it.
 func findIntentID(cfg *config.Config, repoRoot, relPath string) string {
-	dir := filepath.Join(repoRoot, filepath.FromSlash(cfg.IntentsDir))
-	entries, err := os.ReadDir(dir)
+	docs, err := intent.LoadAll(repoRoot, cfg.IntentsDir)
 	if err != nil {
 		return "<intent-id>"
 	}
 
-	for _, entry := range entries {
-		if entry.IsDir() {
+	for _, doc := range docs {
+		if doc == nil || strings.TrimSpace(doc.ID) == "" {
 			continue
 		}
-		ext := strings.ToLower(filepath.Ext(entry.Name()))
-		if ext != ".yaml" && ext != ".yml" {
-			continue
+		if sameRepoPath(doc.FilePath, relPath) {
+			return doc.ID
 		}
-		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			continue
-		}
-		var doc intentScopeDoc
-		if err := yaml.Unmarshal(data, &doc); err != nil {
-			continue
-		}
-		if strings.TrimSpace(doc.ID) == "" {
-			continue
+		for _, c := range doc.Checks {
+			if sameRepoPath(c.Policy, relPath) {
+				return doc.ID
+			}
 		}
 		for _, scope := range doc.Scope {
 			if config.MatchGlob(scope, relPath) {
@@ -366,6 +419,22 @@ func findIntentID(cfg *config.Config, repoRoot, relPath string) string {
 	}
 
 	return "<intent-id>"
+}
+
+// sameRepoPath compares two repository-relative paths, normalizing slashes and
+// stripping a leading "./". Comparison is case-insensitive on Windows.
+func sameRepoPath(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	a = strings.TrimPrefix(filepath.ToSlash(a), "./")
+	b = strings.TrimPrefix(filepath.ToSlash(b), "./")
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
 }
 
 // lookupArg retrieves a string argument by key, falling back to a

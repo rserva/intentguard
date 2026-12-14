@@ -54,7 +54,10 @@ func main() {
 }
 
 func run(args []string) int {
-	repoFlag, rest := extractRepoFlag(args)
+	repoFlag, rest, err := extractRepoFlag(args)
+	if err != nil {
+		return fail(err)
+	}
 	if len(rest) == 0 {
 		printUsage(os.Stdout)
 		return 0
@@ -94,17 +97,18 @@ func run(args []string) int {
 	}
 }
 
-func extractRepoFlag(args []string) (string, []string) {
+func extractRepoFlag(args []string) (string, []string, error) {
 	var repo string
 	remaining := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
 		case arg == "--repo" || arg == "-repo":
-			if i+1 < len(args) {
-				repo = args[i+1]
-				i++
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("%s requires a directory path", arg)
 			}
+			repo = args[i+1]
+			i++
 		case strings.HasPrefix(arg, "--repo="):
 			repo = strings.TrimPrefix(arg, "--repo=")
 		case strings.HasPrefix(arg, "-repo="):
@@ -113,7 +117,7 @@ func extractRepoFlag(args []string) (string, []string) {
 			remaining = append(remaining, arg)
 		}
 	}
-	return repo, remaining
+	return repo, remaining, nil
 }
 
 func resolveRepoRoot(repoFlag string) (string, error) {
@@ -392,6 +396,10 @@ func cmdPropose(repoFlag string, args []string) int {
 		return 1
 	}
 
+	if strings.TrimSpace(*proposedFile) != "" && strings.TrimSpace(*proposedContent) != "" {
+		return fail(fmt.Errorf("--proposed-file and --proposed-content are mutually exclusive"))
+	}
+
 	var content string
 	if strings.TrimSpace(*proposedFile) != "" {
 		data, err := os.ReadFile(*proposedFile)
@@ -448,6 +456,14 @@ func cmdProposals(repoFlag string, args []string) int {
 			}
 			id = rest[1]
 		default:
+			if strings.HasPrefix(rest[0], "-") {
+				fmt.Fprintf(os.Stderr, "intentguard: unknown flag %q for proposals\n", rest[0])
+				return 1
+			}
+			if !strings.HasPrefix(rest[0], "PROP-") {
+				fmt.Fprintf(os.Stderr, "intentguard: unknown proposals subcommand or invalid ID %q (expected list|show <id>)\n", rest[0])
+				return 1
+			}
 			action = "show"
 			id = rest[0]
 		}

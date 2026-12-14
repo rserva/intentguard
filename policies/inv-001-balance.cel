@@ -1,16 +1,17 @@
 // INV-001: Ledger balance integrity invariant.
 // Verifies that the runtime ledger snapshot is structurally sound and that
-// every posted transaction is balanced (non-zero, >= 2 entries, and for
-// two-entry transactions the deltas sum to zero), and that no non-system
-// account is left with a negative balance.
+// every posted transaction is balanced (non-zero, >= 2 entries, and deltas sum
+// to zero), and that no non-system account is left with a negative balance.
 // Input: evidence.runtime.ledger_snapshot
 // Output: bool (true == invariant holds)
 has(evidence.runtime.ledger_snapshot)
+&& has(evidence.runtime.ledger_snapshot.transactions)
+&& has(evidence.runtime.ledger_snapshot.accounts)
 && evidence.runtime.ledger_snapshot.transactions.size() > 0
 && evidence.runtime.ledger_snapshot.transactions.all(tx,
      tx.entries.size() >= 2
      && tx.entries.all(e, e.delta != 0)
-     && (tx.entries.size() != 2 || tx.entries[0].delta + tx.entries[1].delta == 0)
+     && tx.entries.map(e, e.delta).sum() == 0
    )
 && evidence.runtime.ledger_snapshot.accounts.all(k,
      evidence.runtime.ledger_snapshot.accounts[k].system_account == true

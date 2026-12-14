@@ -31,7 +31,19 @@ protected:
   - ".agents/rules/**"
 `
 
-const testIntentDoc = `# INV-001
+const testIntentDoc = `---
+kind: invariant
+id: INV-001
+title: Deployments must never be forced
+status: active
+severity: error
+checks:
+  - id: cel-no-force
+    engine: cel
+    policy: policies/inv-001.cel
+---
+
+# INV-001
 
 ## Invariant
 

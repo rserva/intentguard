@@ -90,6 +90,16 @@ func ComputeProtectedFiles(repoRoot string, cfg *config.Config) (map[string]File
 			return nil
 		}
 
+		if d.Type()&fs.ModeSymlink != 0 {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return fmt.Errorf("resolving symlink %s: %w", relPath, err)
+			}
+			if _, ok := config.NormalizeRelPath(repoRoot, resolved); !ok {
+				return fmt.Errorf("protected symlink %s escapes repository (%s)", relPath, resolved)
+			}
+		}
+
 		info, err := d.Info()
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", path, err)

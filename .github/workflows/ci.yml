@@ -43,8 +43,8 @@ jobs:
 
       - name: Check lock
         shell: bash
-        run: ./bin/intentguard check-lock
+        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} check-lock
 
       - name: Verify probes
         shell: bash
-        run: ./bin/intentguard verify --probes
+        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} verify --probes

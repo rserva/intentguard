@@ -8,12 +8,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/rserva/intentguard/internal/config"
+	"github.com/rserva/intentguard/internal/intent"
 	"github.com/rserva/intentguard/internal/lock"
 )
+
+// proposalIDRe matches well-formed proposal identifiers. Validating against it
+// prevents path traversal (e.g. "../../etc/passwd") via caller-supplied IDs.
+var proposalIDRe = regexp.MustCompile("^PROP-[A-Za-z0-9-]+$")
 
 // Proposal represents a proposed change to a protected file.
 type Proposal struct {
@@ -30,6 +36,103 @@ type Proposal struct {
 	ReviewedBy      string `json:"reviewed_by"`
 	ReviewedAt      string `json:"reviewed_at"`
 	ReviewNote      string `json:"review_note"`
+}
+
+// validateProposalID rejects empty or malformed proposal IDs so that an ID can
+// never be used to escape the proposals directory.
+func validateProposalID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("proposal id must not be empty")
+	}
+	if !proposalIDRe.MatchString(id) {
+		return fmt.Errorf("invalid proposal id %q (must match %s)", id, proposalIDRe.String())
+	}
+	return nil
+}
+
+// rejectSymlinkPath refuses to operate on absPath when it is a symlink, or when
+// its nearest existing ancestor directory resolves (after symlink evaluation)
+// outside of the repository root.
+func rejectSymlinkPath(repoRoot, absPath string) error {
+	if strings.TrimSpace(absPath) == "" {
+		return fmt.Errorf("empty path supplied for symlink check")
+	}
+
+	absRepo, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return fmt.Errorf("resolving repository root %s: %w", repoRoot, err)
+	}
+
+	if info, err := os.Lstat(absPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("path %s is a symlink; refusing to operate on symlinked paths", absPath)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("inspecting path %s: %w", absPath, err)
+	}
+
+	// Walk up to the nearest existing ancestor directory.
+	ancestor := filepath.Dir(absPath)
+	for {
+		info, err := os.Lstat(ancestor)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("ancestor directory %s is a symlink; refusing to operate on symlinked paths", ancestor)
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("inspecting ancestor directory %s: %w", ancestor, err)
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return fmt.Errorf("no existing ancestor directory found for %s", absPath)
+		}
+		ancestor = parent
+	}
+
+	resolvedRepo, err := filepath.EvalSymlinks(absRepo)
+	if err != nil {
+		return fmt.Errorf("resolving symlinks for repository root %s: %w", absRepo, err)
+	}
+	resolvedAncestor, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return fmt.Errorf("resolving symlinks for %s: %w", ancestor, err)
+	}
+
+	rel, err := filepath.Rel(resolvedRepo, resolvedAncestor)
+	if err != nil {
+		return fmt.Errorf("path %s is outside the repository: %w", absPath, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path %s resolves outside the repository (%s resolves to %s)", absPath, ancestor, resolvedAncestor)
+	}
+
+	return nil
+}
+
+// validateIntentReference ensures that a proposal modifying an existing file
+// references an intent that actually exists in the configured intents
+// directory. New files under the intents directory may introduce new IDs.
+func validateIntentReference(repoRoot string, cfg *config.Config, intentID, relPath string) error {
+	intentsDir := filepath.Join(repoRoot, cfg.IntentsDir)
+	info, err := os.Stat(intentsDir)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+
+	docs, err := intent.LoadAll(repoRoot, cfg.IntentsDir)
+	if err != nil {
+		return fmt.Errorf("loading intents to validate proposal: %w", err)
+	}
+
+	for _, doc := range docs {
+		if doc != nil && doc.ID == intentID {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("intent id %q does not match any known intent in %s", intentID, cfg.IntentsDir)
 }
 
 // CreateProposal creates a new proposal for changing a protected file.
@@ -49,6 +152,10 @@ func CreateProposal(repoRoot string, cfg *config.Config, intentID, targetPath, r
 	}
 
 	absPath := filepath.Join(repoRoot, relPath)
+	if err := rejectSymlinkPath(repoRoot, absPath); err != nil {
+		return nil, err
+	}
+
 	var oldContent string
 	var baseSHA256 string
 
@@ -59,6 +166,12 @@ func CreateProposal(repoRoot string, cfg *config.Config, intentID, targetPath, r
 		baseSHA256 = hex.EncodeToString(hash[:])
 	} else if !os.IsNotExist(err) {
 		return nil, fmt.Errorf("reading target file %s: %w", absPath, err)
+	}
+
+	if baseSHA256 != "" {
+		if err := validateIntentReference(repoRoot, cfg, intentID, relPath); err != nil {
+			return nil, err
+		}
 	}
 
 	diffPreview := buildDiffPreview(oldContent, proposedContent, relPath)
@@ -117,6 +230,9 @@ func ListProposals(repoRoot string, cfg *config.Config) ([]*Proposal, error) {
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".json")
+		if err := validateProposalID(id); err != nil {
+			return nil, fmt.Errorf("skipping malformed proposal file %s: %w", entry.Name(), err)
+		}
 		p, err := GetProposal(repoRoot, cfg, id)
 		if err != nil {
 			return nil, fmt.Errorf("loading proposal %s: %w", id, err)
@@ -129,6 +245,10 @@ func ListProposals(repoRoot string, cfg *config.Config) ([]*Proposal, error) {
 
 // GetProposal loads a proposal by ID.
 func GetProposal(repoRoot string, cfg *config.Config, id string) (*Proposal, error) {
+	if err := validateProposalID(id); err != nil {
+		return nil, err
+	}
+
 	path := filepath.Join(repoRoot, cfg.ProposalsDir, id+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -148,6 +268,9 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 	if approver == "" {
 		return nil, fmt.Errorf("approver must not be empty")
 	}
+	if err := validateProposalID(id); err != nil {
+		return nil, err
+	}
 
 	p, err := GetProposal(repoRoot, cfg, id)
 	if err != nil {
@@ -158,10 +281,28 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 		return nil, fmt.Errorf("proposal %s is not open (status: %s)", id, p.Status)
 	}
 
-	absPath := filepath.Join(repoRoot, p.TargetPath)
+	relPath, ok := config.NormalizeRelPath(repoRoot, p.TargetPath)
+	if !ok {
+		return nil, fmt.Errorf("target path %q is outside the repository", p.TargetPath)
+	}
+
+	protected, _ := cfg.IsProtectedPath(repoRoot, relPath)
+	if !protected {
+		return nil, fmt.Errorf("target path %q is not a protected path", relPath)
+	}
+
+	if relPath == cfg.Lockfile {
+		return nil, fmt.Errorf("cannot apply proposal for lockfile %q; use 'lock' or 'approve' instead", cfg.Lockfile)
+	}
+
+	absPath := filepath.Join(repoRoot, relPath)
+	if err := rejectSymlinkPath(repoRoot, absPath); err != nil {
+		return nil, err
+	}
+
 	if p.BaseSHA256 == "" {
 		if _, err := os.Stat(absPath); err == nil {
-			return nil, fmt.Errorf("target file %s now exists but did not when proposal was created", p.TargetPath)
+			return nil, fmt.Errorf("target file %s now exists but did not when proposal was created", relPath)
 		}
 	} else {
 		data, err := os.ReadFile(absPath)
@@ -171,8 +312,14 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 		hash := sha256.Sum256(data)
 		currentSHA := hex.EncodeToString(hash[:])
 		if currentSHA != p.BaseSHA256 {
-			return nil, fmt.Errorf("target file %s has been modified since proposal was created (expected SHA256 %s, got %s)", p.TargetPath, p.BaseSHA256, currentSHA)
+			return nil, fmt.Errorf("target file %s has been modified since proposal was created (expected SHA256 %s, got %s)", relPath, p.BaseSHA256, currentSHA)
 		}
+	}
+
+	origData, readErr := os.ReadFile(absPath)
+	existed := readErr == nil
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("reading target file %s: %w", absPath, readErr)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
@@ -182,6 +329,13 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 		return nil, fmt.Errorf("writing proposed content to %s: %w", absPath, err)
 	}
 
+	rollback := func(stage string, cause error) error {
+		if rbErr := rollbackWrite(absPath, origData, existed); rbErr != nil {
+			return fmt.Errorf("%s: %w (rollback failed: %v)", stage, cause, rbErr)
+		}
+		return fmt.Errorf("%s: %w (changes to %s rolled back)", stage, cause, relPath)
+	}
+
 	now := time.Now().UTC().Format(time.RFC3339)
 	p.Status = "approved"
 	p.ReviewedBy = approver
@@ -189,12 +343,12 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 	p.ReviewNote = note
 
 	if err := saveProposal(repoRoot, cfg, p); err != nil {
-		return nil, fmt.Errorf("saving updated proposal: %w", err)
+		return nil, rollback("saving updated proposal", err)
 	}
 
 	reason := fmt.Sprintf("Approved %s (%s): %s", p.ID, p.TargetPath, note)
 	if _, err := lock.Seal(repoRoot, cfg, approver, reason); err != nil {
-		return nil, fmt.Errorf("sealing lockfile: %w", err)
+		return nil, rollback("sealing lockfile", err)
 	}
 
 	if err := appendAuditEvent(repoRoot, cfg, "proposal_approved", map[string]any{
@@ -210,10 +364,28 @@ func ApproveProposal(repoRoot string, cfg *config.Config, id, approver, note str
 	return p, nil
 }
 
+// rollbackWrite restores absPath to its pre-approval state: the original
+// contents if the file existed, or removal if it did not.
+func rollbackWrite(absPath string, origData []byte, existed bool) error {
+	if existed {
+		if err := os.WriteFile(absPath, origData, 0o644); err != nil {
+			return fmt.Errorf("restoring original content of %s: %w", absPath, err)
+		}
+		return nil
+	}
+	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("removing newly created %s: %w", absPath, err)
+	}
+	return nil
+}
+
 // RejectProposal rejects a proposal.
 func RejectProposal(repoRoot string, cfg *config.Config, id, reviewer, reason string) (*Proposal, error) {
 	if reviewer == "" {
 		return nil, fmt.Errorf("reviewer must not be empty")
+	}
+	if err := validateProposalID(id); err != nil {
+		return nil, err
 	}
 
 	p, err := GetProposal(repoRoot, cfg, id)
@@ -262,6 +434,10 @@ func generateID() (string, error) {
 }
 
 func saveProposal(repoRoot string, cfg *config.Config, p *Proposal) error {
+	if err := validateProposalID(p.ID); err != nil {
+		return err
+	}
+
 	dir := filepath.Join(repoRoot, cfg.ProposalsDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("creating proposals directory: %w", err)

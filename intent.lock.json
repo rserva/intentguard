@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "updated_at": "2026-12-14T05:39:03Z",
+  "updated_at": "2026-12-14T06:19:05Z",
   "updated_by": "@rserva",
-  "reason": "Prepare IntentGuard for open-source release (Apache-2.0)",
+  "reason": "Harden security, engines, hooks, and CI from multi-model review",
   "files": {
     ".agents/hooks.json": {
       "sha256": "8c41ad695b935ef014c522d9d62ca986ff91821c0a2b40b7259dfb903f4d82fb",
@@ -40,9 +40,9 @@
       "size": 9354
     },
     "policies/inv-001-balance.cel": {
-      "sha256": "961e109e7e8d62a018748e9f8bd87ac31a05dc8d0d87bfa3a4ab94449ad219b6",
+      "sha256": "665c5a89e41896984615144366a47d2df91c7198d2d22ac9033cb5128c6b3d77",
       "kind": "policy",
-      "size": 906
+      "size": 939
     },
     "policies/inv-002-idempotency.rego": {
       "sha256": "8b050612df0021bbdd830e282e740c842e8a1df1e7f38c7abfbaf02eb6ed9109",

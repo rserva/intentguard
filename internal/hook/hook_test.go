@@ -655,24 +655,26 @@ func TestFindReferencedProtected(t *testing.T) {
 
 func TestFindIntentID(t *testing.T) {
 	repoRoot := t.TempDir()
-	intentsDir := filepath.Join(repoRoot, "intents")
+	intentsDir := filepath.Join(repoRoot, "intents", "invariants")
 	if err := os.MkdirAll(intentsDir, 0o755); err != nil {
 		t.Fatalf("creating intents dir: %v", err)
 	}
 
-	doc := "id: INV-001\nscope:\n  - intents/invariants/INV-001-double-entry-balance.md\n"
-	if err := os.WriteFile(filepath.Join(intentsDir, "INV-001.yaml"), []byte(doc), 0o644); err != nil {
+	doc := "---\nkind: invariant\nid: INV-001\ntitle: Double entry\nscope:\n  - demo/*.go\nchecks:\n  - id: c1\n    engine: cel\n    policy: policies/inv-001-balance.cel\n---\nBody\n"
+	if err := os.WriteFile(filepath.Join(intentsDir, "INV-001-double-entry-balance.md"), []byte(doc), 0o644); err != nil {
 		t.Fatalf("writing intent doc: %v", err)
 	}
 
 	cfg := &config.Config{IntentsDir: "intents"}
 
-	got := findIntentID(cfg, repoRoot, "intents/invariants/INV-001-double-entry-balance.md")
-	if got != "INV-001" {
-		t.Errorf("findIntentID = %q, want %q", got, "INV-001")
+	if got := findIntentID(cfg, repoRoot, "intents/invariants/INV-001-double-entry-balance.md"); got != "INV-001" {
+		t.Errorf("findIntentID (intent file) = %q, want %q", got, "INV-001")
+	}
+	if got := findIntentID(cfg, repoRoot, "policies/inv-001-balance.cel"); got != "INV-001" {
+		t.Errorf("findIntentID (policy file) = %q, want %q", got, "INV-001")
 	}
 
-	got = findIntentID(cfg, repoRoot, "intents/invariants/OTHER.md")
+	got := findIntentID(cfg, repoRoot, "intents/invariants/OTHER.md")
 	if got != "<intent-id>" {
 		t.Errorf("findIntentID for unmatched scope = %q, want %q", got, "<intent-id>")
 	}

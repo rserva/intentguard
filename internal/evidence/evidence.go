@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -80,7 +81,7 @@ func runProbe(ctx context.Context, repoRoot string, probe config.ProbeConfig) er
 		if mkErr := os.MkdirAll(filepath.Dir(outPath), 0o755); mkErr != nil {
 			return fmt.Errorf("creating output directory: %w", mkErr)
 		}
-		if writeErr := os.WriteFile(outPath, []byte(output), 0o644); writeErr != nil {
+		if writeErr := os.WriteFile(outPath, stdout.Bytes(), 0o644); writeErr != nil {
 			return fmt.Errorf("writing output to %s: %w", probe.OutputPath, writeErr)
 		}
 	}
@@ -297,6 +298,7 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 
 	stdout, err := runGitCommand(ctx, repoRoot, "status", "--porcelain")
 	if err != nil {
+		diff["error"] = err.Error()
 		return diff, nil
 	}
 
@@ -317,6 +319,11 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 		if idx := strings.Index(file, " -> "); idx >= 0 {
 			file = file[idx+4:]
 		}
+		if strings.HasPrefix(file, `"`) && strings.HasSuffix(file, `"`) {
+			if unquoted, uerr := strconv.Unquote(file); uerr == nil {
+				file = unquoted
+			}
+		}
 
 		changedFiles = append(changedFiles, file)
 		if x != ' ' && x != '?' {
@@ -331,8 +338,18 @@ func collectDiff(ctx context.Context, repoRoot string) (map[string]any, error) {
 	diff["staged_files"] = stagedFiles
 	diff["unstaged_files"] = unstagedFiles
 
-	unstagedPatch, _ := runGitCommand(ctx, repoRoot, "diff")
-	stagedPatch, _ := runGitCommand(ctx, repoRoot, "diff", "--cached")
+	var gitErrors []string
+	unstagedPatch, err := runGitCommand(ctx, repoRoot, "diff")
+	if err != nil {
+		gitErrors = append(gitErrors, err.Error())
+	}
+	stagedPatch, err := runGitCommand(ctx, repoRoot, "diff", "--cached")
+	if err != nil {
+		gitErrors = append(gitErrors, err.Error())
+	}
+	if len(gitErrors) > 0 {
+		diff["error"] = strings.Join(gitErrors, "; ")
+	}
 
 	var patch strings.Builder
 	if stagedPatch != "" {
