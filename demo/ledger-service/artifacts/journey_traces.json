@@ -1,0 +1,115 @@
+{
+  "journey_id": "journey-peer-transfer-001",
+  "steps": [
+    {
+      "step_id": "step-1-create-accounts",
+      "actor": "journey:peer-transfer",
+      "action": "create accounts alice,bob",
+      "status": "pass",
+      "details": {
+        "accounts": [
+          "alice",
+          "bob"
+        ]
+      }
+    },
+    {
+      "step_id": "step-2-deposit",
+      "actor": "journey:peer-transfer",
+      "action": "deposit 1000 into alice",
+      "status": "pass",
+      "details": {
+        "amount": 1000,
+        "credit_account": "alice",
+        "debit_account": "system:treasury",
+        "entries": 2,
+        "idempotency_key": "idem-deposit-alice-001",
+        "tx_id": "tx-000001"
+      }
+    },
+    {
+      "step_id": "step-3-transfer",
+      "actor": "journey:peer-transfer",
+      "action": "transfer 350 from alice to bob",
+      "status": "pass",
+      "details": {
+        "amount": 350,
+        "from": "alice",
+        "idempotency_key": "idem-xfer-001",
+        "replayed": false,
+        "to": "bob",
+        "tx_id": "tx-000002"
+      }
+    },
+    {
+      "step_id": "step-4-retry-transfer",
+      "actor": "journey:peer-transfer",
+      "action": "retry transfer with key idem-xfer-001",
+      "status": "pass",
+      "details": {
+        "duplicate_of": "tx-000002",
+        "idempotency_key": "idem-xfer-001",
+        "replayed": true,
+        "transfer_count": 1,
+        "tx_id": "tx-000002"
+      }
+    },
+    {
+      "step_id": "step-5-refund",
+      "actor": "journey:peer-transfer",
+      "action": "refund transfer tx-000002",
+      "status": "pass",
+      "details": {
+        "amount": 350,
+        "entries": 2,
+        "idempotency_key": "idem-refund-001",
+        "reversed_tx_id": "tx-000002",
+        "tx_id": "tx-000003"
+      }
+    },
+    {
+      "step_id": "step-6-assert-final-state",
+      "actor": "journey:peer-transfer",
+      "action": "assert final balances and transaction counts",
+      "status": "pass",
+      "details": {
+        "deposits": 1,
+        "final_balances": {
+          "alice": 1000,
+          "bob": 0,
+          "system:cash_in": 0,
+          "system:treasury": -1000
+        },
+        "refunds": 1,
+        "transactions": 3,
+        "transfers": 1
+      }
+    }
+  ],
+  "transfers": [
+    {
+      "tx_id": "tx-000002",
+      "idempotency_key": "idem-xfer-001",
+      "from": "alice",
+      "to": "bob",
+      "amount": 350,
+      "retried": false
+    },
+    {
+      "tx_id": "tx-000002",
+      "idempotency_key": "idem-xfer-001",
+      "from": "alice",
+      "to": "bob",
+      "amount": 350,
+      "retried": true,
+      "duplicate_of": "tx-000002"
+    }
+  ],
+  "final_balances": {
+    "alice": 1000,
+    "bob": 0,
+    "system:cash_in": 0,
+    "system:treasury": -1000
+  },
+  "passed": true
+}

@@ -1,0 +1,134 @@
+openapi: 3.0.3
+info:
+  title: Ledger Service
+  description: Demo ledger service used by IntentGuard invariant and journey intents.
+  version: 1.0.0
+servers:
+  - url: http://localhost:8080
+    description: Local demo instance
+tags:
+  - name: ledger
+    description: Ledger mutation endpoints
+paths:
+  /transfers:
+    post:
+      tags: [ledger]
+      summary: Create a transfer between two accounts
+      operationId: createTransfer
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          description: Client-supplied idempotency key. Replays of the same key return the original result.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransferRequest'
+      responses:
+        "200":
+          description: Transfer recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LedgerEntry'
+        "409":
+          description: Conflict. Idempotency key replayed with a different payload, or insufficient funds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /refunds:
+    post:
+      tags: [ledger]
+      summary: Refund a previously recorded transfer
+      operationId: createRefund
+      parameters:
+        - in: header
+          name: Idempotency-Key
+          required: true
+          description: Client-supplied idempotency key. Replays of the same key return the original result.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundRequest'
+      responses:
+        "200":
+          description: Refund recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LedgerEntry'
+        "409":
+          description: Conflict. Idempotency key replayed with a different payload, or the original transfer cannot be refunded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+components:
+  schemas:
+    TransferRequest:
+      type: object
+      required: [fromAccount, toAccount, amount, currency]
+      properties:
+        fromAccount:
+          type: string
+        toAccount:
+          type: string
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Minor currency units.
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        memo:
+          type: string
+    RefundRequest:
+      type: object
+      required: [originalTransferId, amount, currency]
+      properties:
+        originalTransferId:
+          type: string
+        amount:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Minor currency units.
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        reason:
+          type: string
+    LedgerEntry:
+      type: object
+      required: [id, status]
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          enum: [posted, replayed]
+        balanceAfter:
+          type: integer
+          format: int64
+        recordedAt:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [idempotency_conflict, insufficient_funds, not_refundable]
+        message:
+          type: string

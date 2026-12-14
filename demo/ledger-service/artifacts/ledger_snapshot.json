@@ -1,0 +1,80 @@
+{
+  "accounts": {
+    "alice": {
+      "id": "alice",
+      "balance": 1000,
+      "system_account": false
+    },
+    "bob": {
+      "id": "bob",
+      "balance": 0,
+      "system_account": false
+    },
+    "system:cash_in": {
+      "id": "system:cash_in",
+      "balance": 0,
+      "system_account": true
+    },
+    "system:treasury": {
+      "id": "system:treasury",
+      "balance": -1000,
+      "system_account": true
+    }
+  },
+  "transactions": [
+    {
+      "id": "tx-000001",
+      "kind": "deposit",
+      "idempotency_key": "idem-deposit-alice-001",
+      "actor": "journey:peer-transfer",
+      "entries": [
+        {
+          "account_id": "system:treasury",
+          "delta": -1000
+        },
+        {
+          "account_id": "alice",
+          "delta": 1000
+        }
+      ],
+      "reversed_tx_id": "",
+      "created_at": "2026-12-14T05:39:06.0364796Z"
+    },
+    {
+      "id": "tx-000002",
+      "kind": "transfer",
+      "idempotency_key": "idem-xfer-001",
+      "actor": "journey:peer-transfer",
+      "entries": [
+        {
+          "account_id": "alice",
+          "delta": -350
+        },
+        {
+          "account_id": "bob",
+          "delta": 350
+        }
+      ],
+      "reversed_tx_id": "tx-000003",
+      "created_at": "2026-12-14T05:39:06.0364796Z"
+    },
+    {
+      "id": "tx-000003",
+      "kind": "refund",
+      "idempotency_key": "idem-refund-001",
+      "actor": "journey:peer-transfer",
+      "entries": [
+        {
+          "account_id": "alice",
+          "delta": 350
+        },
+        {
+          "account_id": "bob",
+          "delta": -350
+        }
+      ],
+      "reversed_tx_id": "tx-000002",
+      "created_at": "2026-12-14T05:39:06.0364796Z"
+    }
+  ]
+}

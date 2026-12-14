@@ -1,0 +1,7 @@
+# IntentGuard Protected Files — Human Review Required
+intents/** @rserva
+policies/** @rserva
+intentguard.yaml @rserva
+intent.lock.json @rserva
+.agents/** @rserva
+.github/** @rserva

@@ -1,0 +1,5 @@
+bin/
+vendor/
+.intentguard/proposals/
+.intentguard/audit.jsonl
+*.exe
