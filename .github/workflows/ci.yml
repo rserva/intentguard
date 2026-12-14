@@ -49,10 +49,10 @@ jobs:
         shell: bash
         run: go build -o bin/intentguard.exe ./cmd/intentguard
 
-      - name: Check lock
+      - name: Check lock (demo)
         shell: bash
-        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} check-lock
+        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} --repo demo/ledger-service check-lock
 
-      - name: Verify probes
+      - name: Verify probes (demo)
         shell: bash
-        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} verify --probes
+        run: ./bin/intentguard${{ runner.os == 'Windows' && '.exe' || '' }} --repo demo/ledger-service verify --probes

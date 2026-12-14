@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-14T07:04:48Z",
+  "updated_by": "@rserva",
+  "reason": "Make demo/ledger-service self-contained",
+  "files": {
+    "intentguard.yaml": {
+      "sha256": "7e753e4109aa33cb055d79c540c261e3c6f952e676a20f51c4161c693be34526",
+      "kind": "config",
+      "size": 533
+    },
+    "intents/invariants/INV-001-double-entry-balance.md": {
+      "sha256": "fc032401f1ffc11cd18dcba01134c2c73d71eb87aa5bf059a5f7d28cede10560",
+      "kind": "intent",
+      "size": 4323
+    },
+    "intents/invariants/INV-002-idempotent-transfers.md": {
+      "sha256": "1edb9ec9b4273c3ce4cdcc61aee5bb024153d1fda37a44b2844b145271c44dbb",
+      "kind": "intent",
+      "size": 4459
+    },
+    "intents/invariants/INV-003-safe-mutation-handling.md": {
+      "sha256": "ce48485c85130bc84d8cb209eac35bf181526042379accad3380417b2b1893c1",
+      "kind": "intent",
+      "size": 7234
+    },
+    "intents/journeys/JRN-001-peer-transfer.md": {
+      "sha256": "0523e53de66d523321f6527e2f9a794995d8dc6c8f4095a783fc4c3e89c4cc61",
+      "kind": "intent",
+      "size": 9294
+    },
+    "policies/inv-001-balance.cel": {
+      "sha256": "665c5a89e41896984615144366a47d2df91c7198d2d22ac9033cb5128c6b3d77",
+      "kind": "policy",
+      "size": 939
+    },
+    "policies/inv-002-idempotency.rego": {
+      "sha256": "67457298de2aee60015a495755d2f108ebcd128527136799db93ecef2ccf37c5",
+      "kind": "policy",
+      "size": 4957
+    },
+    "policies/jrn-001-peer-transfer.rego": {
+      "sha256": "9580bef9d2beaed5067f79c9140e0a432cd2a4c1cf02b3028fa27e5911fc78e6",
+      "kind": "policy",
+      "size": 3494
+    }
+  }
+}

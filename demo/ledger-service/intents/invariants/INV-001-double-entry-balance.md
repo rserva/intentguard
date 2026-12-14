@@ -6,8 +6,8 @@ status: active
 severity: error
 owners: ["platform-finance", "@rserva"]
 scope:
-  - "demo/ledger-service/*.go"
-  - "demo/ledger-service/artifacts/ledger_snapshot.json"
+  - "*.go"
+  - "artifacts/ledger_snapshot.json"
 checks:
   - id: cel-double-entry
     engine: cel
@@ -34,9 +34,9 @@ transaction, and every transaction is a *balanced* set of entries:
    begin with `system:` must satisfy `balance >= 0` at every point in the
    ledger's history, not merely at the final snapshot.
 
-The snapshot in `demo/ledger-service/artifacts/ledger_snapshot.json` is the
+The snapshot in `artifacts/ledger_snapshot.json` is the
 observable artifact these rules are checked against; the Go sources under
-`demo/ledger-service/*.go` are the code paths that are allowed to produce it.
+`*.go` in this directory are the code paths that are allowed to produce it.
 
 ## Why `system:*` accounts may go negative
 

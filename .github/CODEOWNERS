@@ -1,4 +1,8 @@
 # IntentGuard Protected Files — Human Review Required
+demo/ledger-service/intents/** @rserva
+demo/ledger-service/policies/** @rserva
+demo/ledger-service/intentguard.yaml @rserva
+demo/ledger-service/intent.lock.json @rserva
 intents/** @rserva
 policies/** @rserva
 intentguard.yaml @rserva

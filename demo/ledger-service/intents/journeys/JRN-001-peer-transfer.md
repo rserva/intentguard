@@ -7,8 +7,8 @@ severity: error
 owners: ["product-payments", "platform-finance"]
 invariants: ["INV-001", "INV-002"]
 scope:
-  - "demo/ledger-service/*.go"
-  - "demo/ledger-service/artifacts/journey_traces.json"
+  - "*.go"
+  - "artifacts/journey_traces.json"
 steps:
   - id: "step-1-create-accounts"
     actor: "journey:peer-transfer"
@@ -58,7 +58,7 @@ It is expressed as a journey rather than a set of unit tests because the guarant
 are **cross-step**. A transfer that balances in isolation but double-posts on retry, or a refund
 that reverses the wrong amount, is only visible when the whole sequence is replayed and the final
 state is compared against the sum of its parts. That is exactly what
-`demo/ledger-service/artifacts/journey_traces.json` records, and exactly what the checks below
+`artifacts/journey_traces.json` records, and exactly what the checks below
 assert.
 
 This intent is `severity: error`. A failing step here is not a warning to triage later; it blocks

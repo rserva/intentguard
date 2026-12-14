@@ -1,5 +1,5 @@
 bin/
 vendor/
-.intentguard/proposals/
-.intentguard/audit.jsonl
+**/.intentguard/proposals/
+**/.intentguard/audit.jsonl
 *.exe

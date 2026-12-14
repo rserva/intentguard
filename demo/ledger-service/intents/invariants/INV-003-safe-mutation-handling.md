@@ -6,7 +6,7 @@ status: active
 severity: error
 owners: ["security", "platform-finance"]
 scope:
-  - demo/ledger-service/ledger.go
+  - ledger.go
 checks:
   - id: agent-mutation-safety
     engine: agent
