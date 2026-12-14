@@ -265,6 +265,43 @@ func TestCheckTargetPathBlocksNewFileUnderSymlinkedDir(t *testing.T) {
 	}
 }
 
+// TestCheckTargetPathBlocksNewFileUnderSymlinkedRepoAndDir verifies that a new
+// file written through a symlinked repo root and a symlinked directory leading
+// to a protected path is denied.
+func TestCheckTargetPathBlocksNewFileUnderSymlinkedRepoAndDir(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real")
+
+	intentsDir := filepath.Join(realRoot, "intents", "invariants")
+	if err := os.MkdirAll(intentsDir, 0o755); err != nil {
+		t.Fatalf("creating intents directory: %v", err)
+	}
+
+	linkDir := filepath.Join(realRoot, "linkdir")
+	if err := os.Symlink(intentsDir, linkDir); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	aliasRoot := filepath.Join(base, "alias")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	cfg := hardeningTestConfig(t)
+	cfg.Hook.Mode = "deny"
+	cfg.IntentsDir = "intents"
+	cfg.ProtectedPaths = []string{
+		filepath.ToSlash(filepath.Join("intents", "invariants", "*")),
+		"intents/**",
+	}
+
+	out := EvaluatePreToolUse(aliasRoot, cfg, writeCommandInput(filepath.Join("linkdir", "new-invariant.md")))
+
+	if out.Decision != "deny" {
+		t.Fatalf("expected decision %q for new file under symlinked repo and dir, got %q (reason=%q)", "deny", out.Decision, out.Reason)
+	}
+}
+
 // TestInstallGitHooksRefusesOverwriteNonIntentGuardHook verifies that
 // InstallGitHooks refuses to overwrite an existing non-IntentGuard pre-commit
 // hook and preserves its contents.

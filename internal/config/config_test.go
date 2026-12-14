@@ -1007,6 +1007,14 @@ func TestFindRepoRoot_RelativeStartDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FindRepoRoot(%q): %v", ".", err)
 	}
+	// Canonicalize both paths so symlinked temp dirs (e.g. macOS /var ->
+	// /private/var) do not produce spurious mismatches.
+	if resolved, err := filepath.EvalSymlinks(got); err == nil {
+		got = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
 	if got != root {
 		t.Errorf("FindRepoRoot(%q) = %q, want %q", ".", got, root)
 	}
@@ -1116,5 +1124,41 @@ lockfile: "../outside.json"
 `)
 	if _, err := Load(root); err == nil {
 		t.Errorf("Load with escaping lockfile: want error, got nil")
+	}
+}
+
+func TestMatchGlobWithGOOS_BackslashInRelPath(t *testing.T) {
+	if MatchGlobWithGOOS("intents/**", `intents\foo.yaml`, "linux") {
+		t.Errorf("MatchGlobWithGOOS(%q, %q, %q) = true, want false", "intents/**", `intents\foo.yaml`, "linux")
+	}
+	if MatchGlobWithGOOS("intents/**", `intents\foo.yaml`, "darwin") {
+		t.Errorf("MatchGlobWithGOOS(%q, %q, %q) = true, want false", "intents/**", `intents\foo.yaml`, "darwin")
+	}
+	if !MatchGlobWithGOOS("intents/**", `intents\foo.yaml`, "windows") {
+		t.Errorf("MatchGlobWithGOOS(%q, %q, %q) = false, want true", "intents/**", `intents\foo.yaml`, "windows")
+	}
+}
+
+func TestNormalizeRelPath_SymlinkedRepoRootAlias(t *testing.T) {
+	base := t.TempDir()
+	realRoot := mustMkdir(t, filepath.Join(base, "real"))
+	aliasRoot := filepath.Join(base, "alias")
+	if err := os.Symlink(realRoot, aliasRoot); err != nil {
+		t.Skipf("symlink not supported: %v", err)
+	}
+
+	rel, ok := NormalizeRelPath(aliasRoot, filepath.Join(realRoot, "intents", "INV-001.md"))
+	if !ok || rel != "intents/INV-001.md" {
+		t.Errorf("NormalizeRelPath(aliasRoot, realRoot/intents/INV-001.md) = (%q, %t), want (%q, true)", rel, ok, "intents/INV-001.md")
+	}
+
+	rel, ok = NormalizeRelPath(realRoot, filepath.Join(aliasRoot, "intents", "INV-001.md"))
+	if !ok || rel != "intents/INV-001.md" {
+		t.Errorf("NormalizeRelPath(realRoot, aliasRoot/intents/INV-001.md) = (%q, %t), want (%q, true)", rel, ok, "intents/INV-001.md")
+	}
+
+	rel, ok = NormalizeRelPath(aliasRoot, filepath.Join(base, "outside", "INV-001.md"))
+	if ok || rel != "" {
+		t.Errorf("NormalizeRelPath(aliasRoot, base/outside/INV-001.md) = (%q, %t), want (\"\", false)", rel, ok)
 	}
 }
